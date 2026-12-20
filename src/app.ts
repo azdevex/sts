@@ -1,6 +1,6 @@
 import { verifyOidc, peekKid, type Claims } from "./oidc.ts";
 import { appJwt, decryptText, encryptText, fromB64, toB64 } from "./keys.ts";
-import { checkClaims, parseRule, resolvePermissions, RuleError, targetAllowed, type Rule } from "./rules.ts";
+import { checkClaims, checkUser, parseRule, resolvePermissions, RuleError, targetAllowed, type Rule } from "./rules.ts";
 
 export interface Store { get(k: string): Promise<any>; put(k: string, v: any): Promise<void>; take(k: string): Promise<any> }
 export interface Env { KEY_SECRET: string; SETUP_OWNER?: string; AUDIENCE?: string }
@@ -81,11 +81,25 @@ async function loadRule(d: Deps, env: Env, owner: string, repo: string, name: st
   }
 }
 
+export type Caller = { kind: "workflow"; claims: Claims } | { kind: "user"; user: { login: string; id: number } };
+const looksLikeJwt = (t: string) => t.split(".").length === 3 && t.startsWith("ey");
+
+// A bearer that is not a JWT is a GitHub user token: identify the user, keep nothing, ignore the token's scopes.
+async function authenticateUser(d: Deps, token: string): Promise<Caller> {
+  const r = await gh(d, "/user", { token });
+  if (r.status === 401 || r.status === 403) throw new Denied(401, "GitHub does not accept this user token");
+  if (!r.ok) throw new Denied(502, "could not identify the GitHub user");
+  const u: any = await r.json();
+  if (typeof u.login !== "string" || !Number.isInteger(u.id) || u.type !== "User") throw new Denied(401, "the token does not identify a GitHub user");
+  return { kind: "user", user: { login: u.login, id: u.id } };
+}
+
 let jwksCache: { keys: any[]; at: number } | undefined;
-async function authenticate(d: Deps, env: Env, req: Request): Promise<Claims> {
+async function authenticate(d: Deps, env: Env, req: Request): Promise<Caller> {
   const h = req.headers.get("authorization") ?? "";
   const m = /^Bearer (.+)$/i.exec(h);
   if (!m) throw new Denied(401, "missing bearer OIDC token");
+  if (!looksLikeJwt(m[1])) return authenticateUser(d, m[1]);
   const audience = env.AUDIENCE ?? new URL(req.url).origin;
   const kid = peekKid(m[1]);
   if (!jwksCache || d.now() - jwksCache.at > 600 || !jwksCache.keys.some((k) => k.kid === kid)) {
@@ -93,7 +107,7 @@ async function authenticate(d: Deps, env: Env, req: Request): Promise<Claims> {
     if (!r.ok) throw new Denied(502, "could not fetch the GitHub OIDC keys");
     jwksCache = { keys: ((await r.json()) as any).keys, at: d.now() };
   }
-  try { return await verifyOidc(m[1], jwksCache, { now: d.now(), audience }); }
+  try { return { kind: "workflow", claims: await verifyOidc(m[1], jwksCache, { now: d.now(), audience }) }; }
   catch (e: any) { throw new Denied(401, "invalid OIDC token: " + e.message); }
 }
 
@@ -101,16 +115,17 @@ const TARGET = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/;
 const NAME = /^[A-Za-z0-9._-]{1,100}$/;
 
 async function authorize(d: Deps, env: Env, req: Request, body: any, need: "token" | "release") {
-  const claims = await authenticate(d, env, req);
+  const caller = await authenticate(d, env, req);
   const tm = typeof body?.target === "string" ? TARGET.exec(body.target) : null;
   if (!tm) throw new Denied(400, "target must be owner/repo");
   if (typeof body.rule !== "string" || !NAME.test(body.rule)) throw new Denied(400, "rule must be a rule name");
   const [, owner, repo] = tm;
   const { rule, source } = await loadRule(d, env, owner, repo, body.rule);
   let why: string | undefined;
-  try { why = checkClaims(rule, claims, owner); } catch (e) { if (e instanceof RuleError) throw new Denied(403, "rule " + body.rule + " is invalid: " + e.message); throw e; }
+  const claims: Claims = caller.kind === "workflow" ? caller.claims : {};
+  try { why = caller.kind === "user" ? checkUser(rule, caller.user) : checkClaims(rule, claims, owner); } catch (e) { if (e instanceof RuleError) throw new Denied(403, "rule " + body.rule + " is invalid: " + e.message); throw e; }
   if (why) throw new Denied(403, why);
-  if (rule.default_branch) {
+  if (rule.default_branch && caller.kind === "workflow") {
     const cm = TARGET.exec(String(claims.repository ?? ""));
     if (!cm) throw new Denied(403, "token has no repository claim");
     const t = await installToken(d, env, cm[1], [cm[2]], { metadata: "read" }).catch(() => { throw new Denied(403, "cannot verify the default branch: the GitHub App has no access to caller repository " + claims.repository); });
@@ -120,7 +135,7 @@ async function authorize(d: Deps, env: Env, req: Request, body: any, need: "toke
     if (claims.ref !== "refs/heads/" + db) throw new Denied(403, "the rule requires the caller's default branch (" + db + "); this run is on " + claims.ref);
   }
   if (need === "release" && rule.releases !== "publish") throw new Denied(403, "the rule does not grant releases: publish");
-  return { claims, rule, source, owner, repo };
+  return { caller, claims, rule, source, owner, repo };
 }
 
 async function readBody(req: Request): Promise<any> {

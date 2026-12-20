@@ -64,9 +64,39 @@ default_branch: true
 releases: publish
 ```
 
+## Using the broker from your machine
+
+Callers outside a workflow send a **GitHub user token** instead of an OIDC token, for example `gh auth token` or a token from the app's device flow. The broker calls `GET /user`, takes the login and numeric id, and forgets the token: it is never stored or logged, never sent anywhere else, and its scopes are ignored. A rule must name the user, with both login and numeric id, so a renamed or reused login does not match:
+
+```yaml
+# owner/.github/.github/sts/local-publish.yaml
+targets: sts-check-public
+users:
+  - login: octocat
+    id: 583231          # curl -s https://api.github.com/users/octocat | jq .id
+permissions:
+  contents: write       # same grants and limits as for workflows
+releases: publish
+```
+
+`users` can stand alone, or sit beside `subject`/`subject_pattern` (then either kind of caller may match). A rule without `users` refuses users; a rule with only `users` refuses workflows. `default_branch` applies to workflow callers only. Deny by default: a user is allowed only by a rule in the target owner's repos that names them.
+
+```sh
+BROKER=https://sts.ref12cf.workers.dev
+GH=$(gh auth token)
+
+# a scoped one-hour token
+curl -s -H "Authorization: Bearer $GH" -d '{"target":"azdevex/sts-check-public","rule":"local-publish"}' $BROKER/token
+
+# or let the broker publish a release, with an asset
+curl -s -H "Authorization: Bearer $GH" -d "{\"target\":\"azdevex/sts-check-public\",\"rule\":\"local-publish\",\"tag\":\"v0.1.0\",\"commit\":\"$(git rev-parse HEAD)\",\"assets\":[{\"name\":\"a.txt\",\"content_base64\":\"$(base64 -w0 a.txt)\"}]}" $BROKER/release
+```
+
+The `commit` must be a full sha that exists in the target repo. The device flow only works if "Enable Device Flow" is switched on in the GitHub App's settings (the owner's setting; the broker does not change it).
+
 ## API
 
-The bearer token is the workflow's OIDC token with audience = the broker URL. Refusals are `403` with `{"error":"denied","reason":"..."}` and never contain a token.
+The bearer token is the workflow's OIDC token with audience = the broker URL, or a GitHub user token (see above). Refusals are `403` with `{"error":"denied","reason":"..."}` and never contain a token.
 
 * `POST /token` `{ "target": "owner/repo", "rule": "name", "permissions": { "contents": "write" } }` (permissions optional, a subset of the rule's) returns `{ token, expires_at, permissions, repository }`.
 * `POST /release` `{ "target", "rule", "tag", "commit": "<40-char sha>", "name", "notes", "draft", "prerelease", "assets": [{ "name", "content_base64", "content_type" }] }` returns `{ id, html_url, tag, assets }`. The release is created as a draft, assets are uploaded, then it is published, so it never appears without its assets.

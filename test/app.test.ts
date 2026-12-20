@@ -162,6 +162,35 @@ test("isolation: another owner's own rule cannot reach azdevex repos; a repo's o
   assert.ok(tokenReq.every((x) => x === "sts-check-public" || x === ".github" || x === "repo"));
 });
 
+const USER_RULE = `targets: sts-check-public\nusers:\n  - login: Octo-Owner\n    id: 857364\npermissions:\n  contents: write\nreleases: publish\n`;
+test("user caller: named user gets a scoped token and can publish; others are refused", async () => {
+  const w = await world({ "azdevex/.github:.github/sts/user-rule.yaml": USER_RULE });
+  const tok = "ghu_octo-owner_857364";
+  const t = await w.call("/token", null, { target: PUB, rule: "user-rule" }, tok);
+  assert.equal(t.status, 200, t.text);
+  assert.deepEqual(JSON.parse(t.text).permissions, { contents: "write" });
+  const rel = await w.call("/release", null, { target: PUB, rule: "user-rule", tag: "u1", commit: SHA }, tok);
+  assert.equal(rel.status, 200, rel.text); assert.doesNotMatch(rel.text, /ghs_/);
+  // renamed/reused login: same login, different id; or same id, different login
+  for (const bad of ["ghu_octo-owner_999", "ghu_someone-else_857364", "ghu_other_1"]) {
+    const r = await w.call("/token", null, { target: PUB, rule: "user-rule" }, bad);
+    assert.equal(r.status, 403); assert.match(r.text, /not named by the rule/);
+  }
+  // the user token is never forwarded to GitHub except to GET /user
+  assert.ok(w.gh.calls.every((c) => !JSON.stringify(c.body ?? "").includes(tok)));
+});
+test("user caller: rules that do not name users, and workflow-only rules, refuse users; user rules refuse workflows", async () => {
+  const w = await world({ "azdevex/.github:.github/sts/user-rule.yaml": USER_RULE });
+  for (const rule of ["publish-token", "release-any"]) {
+    const r = await w.call("/token", null, { target: PUB, rule }, "ghu_octo-owner_857364");
+    assert.equal(r.status, 403); assert.match(r.text, /does not allow GitHub user callers/);
+  }
+  const r = await w.call("/token", claimsFor(PRIV), { target: PUB, rule: "user-rule" });
+  assert.equal(r.status, 403); assert.match(r.text, /does not allow workflow callers/);
+  const bad = await w.call("/token", null, { target: PUB, rule: "user-rule" }, "not-a-token");
+  assert.equal(bad.status, 401);
+});
+
 test("default branch cannot be verified when the app does not cover the caller", async () => {
   const w = await world({}, ["sts-check-public", ".github"]);
   const r = await w.call("/release", claimsFor(PRIV), { target: PUB, rule: "release-any", tag: "v1", commit: SHA });

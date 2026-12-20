@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createSign, createPublicKey, createVerify } from "node:crypto";
 import { verifyOidc } from "../src/oidc.ts";
 import { appJwt, decryptText, encryptText } from "../src/keys.ts";
-import { checkClaims, parseRule, resolvePermissions, RuleError, targetAllowed } from "../src/rules.ts";
+import { checkClaims, checkUser, parseRule, resolvePermissions, RuleError, targetAllowed } from "../src/rules.ts";
 import { AUD, NOW, appPem, claimsFor, oidcJwks, oidcKeys, signOidc, ORG_RULE, NARROW_RULE } from "./helpers.ts";
 
 const expect = { now: NOW, audience: AUD };
@@ -52,6 +52,14 @@ test("rules: claim checks use full-match regex and ${owner}", () => {
   assert.ok(checkClaims(org, claimsFor("azdevex/x", "refs/heads/m", { sub: "repo:azdevex/x:ref:refs/heads/m\nrepo:evil/y:ref:refs/heads/m" }), "azdevex"));
   const exact = parseRule("subject: abc\ntargets: '*'\n", true);
   assert.ok(checkClaims(exact, { iss: "https://token.actions.githubusercontent.com", sub: "abcd" }, "o"));
+});
+test("rules: users need login and numeric id", () => {
+  const ok = parseRule("targets: x\nusers:\n  - {login: Foo, id: 5}\n", true);
+  assert.equal(checkUser(ok, { login: "FOO", id: 5 }), undefined);
+  assert.ok(checkUser(ok, { login: "foo", id: 6 }));
+  assert.ok(checkUser(parseRule(NARROW_RULE, true), { login: "foo", id: 5 }));
+  for (const bad of ["users: []", "users: [{login: foo}]", "users: [{login: foo, id: '5'}]", "users: [foo]"]) assert.throws(() => parseRule("targets: x\n" + bad + "\n", true), RuleError);
+  assert.throws(() => parseRule("targets: x\nsubject: a\nusers: [{login: a, id: 1}]\n", false) && parseRule("users: [{login: a, id: 1}]\ntargets: x\n", false), RuleError);
 });
 test("rules: permission resolution", () => {
   const r = parseRule(NARROW_RULE, true);

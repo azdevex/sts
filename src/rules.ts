@@ -14,13 +14,14 @@ export interface Rule {
   subject_pattern?: string;
   claim_pattern: Record<string, string>;
   permissions: Record<string, "read" | "write">;
+  users?: { login: string; id: number }[];
   releases?: "publish";
   targets?: "*" | string[];
   default_branch?: boolean;
 }
 export class RuleError extends Error {}
 
-const KEYS = new Set(["issuer", "subject", "subject_pattern", "claim_pattern", "permissions", "releases", "targets", "default_branch"]);
+const KEYS = new Set(["issuer", "subject", "subject_pattern", "claim_pattern", "permissions", "releases", "targets", "default_branch", "users"]);
 
 export function parseRule(text: string, central: boolean): Rule {
   let doc: any;
@@ -30,7 +31,15 @@ export function parseRule(text: string, central: boolean): Rule {
   const issuer = doc.issuer ?? GITHUB_ISSUER;
   if (typeof issuer !== "string") throw new RuleError("issuer must be a string");
   for (const k of ["subject", "subject_pattern"]) if (doc[k] !== undefined && typeof doc[k] !== "string") throw new RuleError(k + " must be a string");
-  if (doc.subject === undefined && doc.subject_pattern === undefined) throw new RuleError("rule needs subject or subject_pattern");
+  let users: Rule["users"];
+  if (doc.users !== undefined) {
+    if (!Array.isArray(doc.users) || !doc.users.length) throw new RuleError("users must be a non-empty list of {login, id}");
+    users = doc.users.map((u: any) => {
+      if (!u || typeof u.login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(u.login) || !Number.isInteger(u.id) || u.id <= 0) throw new RuleError("each user needs login and numeric id");
+      return { login: u.login.toLowerCase(), id: u.id as number };
+    });
+  }
+  if (doc.subject === undefined && doc.subject_pattern === undefined && !users) throw new RuleError("rule needs subject, subject_pattern or users");
   const claim_pattern: Record<string, string> = {};
   for (const [k, v] of Object.entries(doc.claim_pattern ?? {})) {
     if (typeof v !== "string") throw new RuleError("claim_pattern values must be strings");
@@ -55,7 +64,7 @@ export function parseRule(text: string, central: boolean): Rule {
     // Targets are repo names of the rule's own owner; anything with an owner part (or a pattern) is invalid.
     if (Array.isArray(targets) && !targets.every((x) => /^[A-Za-z0-9._-]{1,100}$/.test(x))) throw new RuleError("targets must be plain repo names of this owner, not owner/repo");
   } else if (doc.targets !== undefined) throw new RuleError("targets is only allowed in the owner's .github repo");
-  return { issuer, subject: doc.subject, subject_pattern: doc.subject_pattern, claim_pattern, permissions, releases: doc.releases, targets, default_branch: doc.default_branch === true };
+  return { issuer, subject: doc.subject, subject_pattern: doc.subject_pattern, claim_pattern, permissions, users, releases: doc.releases, targets, default_branch: doc.default_branch === true };
 }
 
 export const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -69,8 +78,16 @@ export function targetAllowed(rule: Rule, repo: string): boolean {
   return rule.targets === undefined || rule.targets === "*" || rule.targets.includes(repo);
 }
 
+/** A GitHub user caller: the rule must name both the login and the numeric id. */
+export function checkUser(rule: Rule, user: { login: string; id: number }): string | undefined {
+  if (!rule.users) return "the rule does not allow GitHub user callers";
+  if (!rule.users.some((u) => u.id === user.id && u.login === user.login.toLowerCase())) return "this GitHub user is not named by the rule";
+  return undefined;
+}
+
 /** Returns a denial reason, or undefined when the claims satisfy the rule. */
 export function checkClaims(rule: Rule, claims: Claims, owner: string): string | undefined {
+  if (rule.subject === undefined && rule.subject_pattern === undefined) return "the rule does not allow workflow callers";
   if (claims.iss !== rule.issuer) return "issuer does not match the rule";
   const sub = String(claims.sub ?? "");
   if (rule.subject !== undefined && rule.subject !== sub) return "subject does not match the rule";

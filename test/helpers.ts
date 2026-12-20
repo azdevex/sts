@@ -43,6 +43,10 @@ export function fakeGithub(o: { files: Record<string, string>; installed: string
     const J = (s: number, b: any) => new Response(JSON.stringify(b), { status: s, headers: { "content-type": "application/json" } });
     const p = url.pathname;
     if (url.host === "token.actions.githubusercontent.com") return J(200, oidcJwks);
+    if (p === "/user") {
+      const m2 = /^Bearer ghu_([a-z0-9-]+)_(\d+)$/.exec(String((init.headers ?? {}).authorization ?? ""));
+      return m2 ? J(200, { login: m2[1], id: Number(m2[2]), type: "User" }) : J(401, { message: "Bad credentials" });
+    }
     let m: RegExpExecArray | null;
     if ((m = /^\/orgs\/([^/]+)\/installation$/.exec(p))) return (o.orgs ?? ["azdevex"]).includes(m[1]) ? J(200, { id: 1, permissions: o.held ?? { contents: "write", metadata: "read" } }) : J(404, {});
     if (/^\/users\/[^/]+\/installation$/.test(p)) return J(404, {});
