@@ -37,10 +37,11 @@ Rule permissions and the app permission each one needs (GitHub App settings, "Re
 | `contents: read` / `write` | Contents: read / read & write | read code; push code, create releases |
 | `workflows: write` | Workflows: read & write | push changes to `.github/workflows/*` (needs `contents: write` too for the push) |
 | `actions: read` / `write` | Actions: read / read & write | read runs and artifacts; run, cancel, re-run workflows |
+| `packages: read` / `write` | Packages: read / read & write | container registry and other packages (ghcr.io support for installation tokens is limited by GitHub) |
 | (Metadata: read) | Metadata: read | always granted by GitHub; the broker uses it for the default-branch check |
 | `releases: publish` | Contents: read & write | broker-side only, no token returned |
 
-A rule may only name `contents`, `workflows` and `actions` (read or write; `metadata` is read only). The broker reads each installation's *actual* granted permissions at request time and refuses a request, naming the missing permission, when the rule asks for more than that installation has. So the owner can add permissions to the app later (and accept the change on each installation) without redeploying the broker. Unknown keys invalidate a rule (fail closed). Rules asking for a permission outside that list are invalid.
+A rule may only name `contents`, `workflows`, `actions` and `packages` (read or write; `metadata` is read only). The broker reads each installation's *actual* granted permissions at request time and refuses a request, naming the missing permission, when the rule asks for more than that installation has. So the owner can add permissions to the app later (and accept the change on each installation) without redeploying the broker. Unknown keys invalidate a rule (fail closed). Rules asking for a permission outside that list are invalid.
 
 Other details: A rule with only `releases` refuses token requests.
 

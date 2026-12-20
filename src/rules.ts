@@ -5,7 +5,7 @@ import { GITHUB_ISSUER, type Claims } from "./oidc.ts";
 
 // Most a rule may ask for. The broker also checks each installation's actual grant at request time,
 // so a permission the owner has not (yet) given the app is refused with a reason, not assumed.
-export const APP_PERMISSIONS: Record<string, "read" | "write"> = { contents: "write", workflows: "write", actions: "write", metadata: "read" };
+export const APP_PERMISSIONS: Record<string, "read" | "write"> = { contents: "write", workflows: "write", actions: "write", packages: "write", metadata: "read" };
 const RANK: Record<string, number> = { read: 1, write: 2 };
 
 export interface Rule {
