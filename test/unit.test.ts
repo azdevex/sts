@@ -40,7 +40,8 @@ test("rules: parsing, scope and strictness", () => {
   assert.throws(() => parseRule("subject: a\ntargets: x\n", false), RuleError);         // repo-level must not
   assert.throws(() => parseRule("targets: '*'\n", true), RuleError);                    // needs a subject
   assert.throws(() => parseRule("subject: a\ntargets: '*'\nbogus: 1\n", true), RuleError);
-  assert.throws(() => parseRule("subject: a\ntargets: '*'\npermissions:\n  issues: write\n", true), RuleError); // not held by the app
+  assert.throws(() => parseRule("subject: a\ntargets: '*'\npermissions:\n  issues: write\n", true), RuleError); // not a rule permission
+  assert.equal(parseRule("subject: a\ntargets: '*'\npermissions:\n  workflows: write\n  actions: read\n", true).permissions.workflows, "write");
   assert.throws(() => parseRule("subject: a\ntargets: '*'\npermissions:\n  metadata: write\n", true), RuleError);
 });
 test("rules: claim checks use full-match regex and ${owner}", () => {

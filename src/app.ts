@@ -39,6 +39,11 @@ async function installToken(d: Deps, env: Env, owner: string, repos: string[], p
   if (r.status === 404) r = await gh(d, "/users/" + owner + "/installation", { token: jwt });
   if (!r.ok) throw new Denied(403, "the GitHub App is not installed on " + owner);
   const inst: any = await r.json();
+  const held: Record<string, string> = inst.permissions ?? {};
+  for (const [k, v] of Object.entries(perms)) {
+    const h = held[k];
+    if (!h || (v === "write" && h !== "write")) throw new Denied(403, "the GitHub App installation on " + owner + " does not have permission " + k + ": " + v + (h ? " (it has " + k + ": " + h + ")" : "") + "; the owner must grant it to the app and accept the change");
+  }
   const t = await gh(d, "/app/installations/" + inst.id + "/access_tokens", { method: "POST", token: jwt, body: { repositories: repos, permissions: perms } });
   if (!t.ok) throw new Denied(403, "the GitHub App installation does not cover " + owner + "/" + repos.join(", "));
   const j: any = await t.json();

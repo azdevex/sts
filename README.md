@@ -30,7 +30,19 @@ Octo-sts fields: `issuer`, `subject`, `subject_pattern`, `claim_pattern`, `permi
 * `releases: publish` - the caller may have the broker create releases (and upload assets) in the target. It never yields a token.
 * `default_branch: true` - the run's `ref` must be the default branch of the caller repository. The broker looks it up, so the app must be installed on the caller repo; otherwise the request is refused.
 
-The app holds Contents read/write and Metadata read; a rule asking for more is invalid. Unknown keys invalidate a rule (fail closed). A rule with only `releases` refuses token requests.
+Rule permissions and the app permission each one needs (GitHub App settings, "Repository permissions"):
+
+| rule permission | app permission needed | used for |
+|---|---|---|
+| `contents: read` / `write` | Contents: read / read & write | read code; push code, create releases |
+| `workflows: write` | Workflows: read & write | push changes to `.github/workflows/*` (needs `contents: write` too for the push) |
+| `actions: read` / `write` | Actions: read / read & write | read runs and artifacts; run, cancel, re-run workflows |
+| (Metadata: read) | Metadata: read | always granted by GitHub; the broker uses it for the default-branch check |
+| `releases: publish` | Contents: read & write | broker-side only, no token returned |
+
+A rule may only name `contents`, `workflows` and `actions` (read or write; `metadata` is read only). The broker reads each installation's *actual* granted permissions at request time and refuses a request, naming the missing permission, when the rule asks for more than that installation has. So the owner can add permissions to the app later (and accept the change on each installation) without redeploying the broker. Unknown keys invalidate a rule (fail closed). Rules asking for a permission outside that list are invalid.
+
+Other details: A rule with only `releases` refuses token requests.
 
 Example, any repo of `azdevex` may publish releases to any repo of `azdevex` from its default branch:
 

@@ -3,7 +3,9 @@
 import { parse } from "yaml";
 import { GITHUB_ISSUER, type Claims } from "./oidc.ts";
 
-export const APP_PERMISSIONS: Record<string, "read" | "write"> = { contents: "write", metadata: "read" };
+// Most a rule may ask for. The broker also checks each installation's actual grant at request time,
+// so a permission the owner has not (yet) given the app is refused with a reason, not assumed.
+export const APP_PERMISSIONS: Record<string, "read" | "write"> = { contents: "write", workflows: "write", actions: "write", metadata: "read" };
 const RANK: Record<string, number> = { read: 1, write: 2 };
 
 export interface Rule {
@@ -38,7 +40,7 @@ export function parseRule(text: string, central: boolean): Rule {
   for (const [k, v] of Object.entries(doc.permissions ?? {})) {
     if (!(k in APP_PERMISSIONS)) throw new RuleError("permission not available to this app: " + k);
     if (v !== "read" && v !== "write") throw new RuleError("permission level must be read or write: " + k);
-    if (RANK[v as string] > RANK[APP_PERMISSIONS[k]]) throw new RuleError("app does not hold " + k + ": " + v);
+    if (RANK[v as string] > RANK[APP_PERMISSIONS[k]]) throw new RuleError("rules cannot grant " + k + ": " + v);
     permissions[k] = v as "read" | "write";
   }
   if (doc.releases !== undefined && doc.releases !== "publish") throw new RuleError("releases must be 'publish'");

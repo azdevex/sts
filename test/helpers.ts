@@ -32,7 +32,7 @@ permissions:
   contents: write
 `;
 
-export function fakeGithub(o: { files: Record<string, string>; installed: string[]; defaults?: Record<string, string> }) {
+export function fakeGithub(o: { files: Record<string, string>; installed: string[]; defaults?: Record<string, string>; held?: Record<string, string> }) {
   const calls: { method: string; url: string; body?: any }[] = [];
   const store = new Map<string, any>();
   const f = async (input: any, init: any = {}): Promise<Response> => {
@@ -44,7 +44,7 @@ export function fakeGithub(o: { files: Record<string, string>; installed: string
     const p = url.pathname;
     if (url.host === "token.actions.githubusercontent.com") return J(200, oidcJwks);
     let m: RegExpExecArray | null;
-    if ((m = /^\/orgs\/([^/]+)\/installation$/.exec(p))) return m[1] === "azdevex" ? J(200, { id: 1 }) : J(404, {});
+    if ((m = /^\/orgs\/([^/]+)\/installation$/.exec(p))) return m[1] === "azdevex" ? J(200, { id: 1, permissions: o.held ?? { contents: "write", metadata: "read" } }) : J(404, {});
     if (/^\/users\/[^/]+\/installation$/.test(p)) return J(404, {});
     if (method === "POST" && p === "/app/installations/1/access_tokens") {
       const b = JSON.parse(init.body);

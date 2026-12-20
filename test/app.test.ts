@@ -9,11 +9,11 @@ const memStore = (): Store & { m: Map<string, any> } => {
   const m = new Map<string, any>();
   return { m, get: async (k) => m.get(k) ?? null, put: async (k, v) => { m.set(k, structuredClone(v)); }, take: async (k) => { const v = m.get(k) ?? null; m.delete(k); return v; } };
 };
-async function world(extra: Record<string, string> = {}, installed = ["sts-check-public", ".github", "sts-check-private"]) {
+async function world(extra: Record<string, string> = {}, installed = ["sts-check-public", ".github", "sts-check-private"], held?: Record<string, string>) {
   const store = memStore();
   store.m.set("app", { id: 42, slug: "azdevex-sts", key: await encryptText(env.KEY_SECRET, appPem.privateKey) });
   const files = { "azdevex/.github:.github/sts/release-any.yaml": ORG_RULE, "azdevex/.github:.github/sts/publish-token.yaml": NARROW_RULE, ...extra };
-  const gh = fakeGithub({ files, installed });
+  const gh = fakeGithub({ files, installed, held });
   const d = { fetch: gh.fetch, store, now: () => NOW };
   const call = async (path: string, claims: any, body: any, token?: string) => {
     const t = token ?? (await signOidc(claims));
@@ -103,6 +103,19 @@ test("repo-level rule in the target repo is found first and covers only that rep
   const w = await world({ "azdevex/sts-check-public:.github/sts/publish-token.yaml": own });
   const r = await w.call("/token", claimsFor(PRIV), { target: PUB, rule: "publish-token" });
   assert.deepEqual(JSON.parse(r.text).permissions, { contents: "read" });
+});
+
+test("rule asks for a permission the installation lacks: refused with a reason; later grant works", async () => {
+  const wf = `targets: sts-check-public\nsubject: repo:azdevex/sts-check-private:ref:refs/heads/main\npermissions:\n  workflows: write\n  actions: read\n`;
+  let w = await world({ "azdevex/.github:.github/sts/wf.yaml": wf });
+  let r = await w.call("/token", claimsFor(PRIV), { target: PUB, rule: "wf" });
+  assert.equal(r.status, 403); assert.match(r.text, /does not have permission workflows: write/); assert.doesNotMatch(r.text, /ghs_/);
+  w = await world({ "azdevex/.github:.github/sts/wf.yaml": wf }, undefined, { contents: "write", metadata: "read", workflows: "write", actions: "read" });
+  r = await w.call("/token", claimsFor(PRIV), { target: PUB, rule: "wf" });
+  assert.equal(r.status, 200); assert.deepEqual(JSON.parse(r.text).permissions, { workflows: "write", actions: "read" });
+  w = await world({ "azdevex/.github:.github/sts/wf.yaml": wf.replace("actions: read", "actions: write") }, undefined, { contents: "write", metadata: "read", workflows: "write", actions: "read" });
+  r = await w.call("/token", claimsFor(PRIV), { target: PUB, rule: "wf" });
+  assert.equal(r.status, 403); assert.match(r.text, /actions: write \(it has actions: read\)/);
 });
 
 test("default branch cannot be verified when the app does not cover the caller", async () => {
