@@ -5,7 +5,7 @@ import { GITHUB_ISSUER, type Claims } from "./oidc.ts";
 
 // Most a rule may ask for. The broker also checks each installation's actual grant at request time,
 // so a permission the owner has not (yet) given the app is refused with a reason, not assumed.
-export const APP_PERMISSIONS: Record<string, "read" | "write"> = { contents: "write", workflows: "write", actions: "write", packages: "write", metadata: "read" };
+export const APP_PERMISSIONS: Record<string, "read" | "write"> = { contents: "write", workflows: "write", actions: "write", packages: "write", pages: "write", secrets: "write", metadata: "read" };
 const RANK: Record<string, number> = { read: 1, write: 2 };
 
 export interface Rule {
@@ -52,6 +52,8 @@ export function parseRule(text: string, central: boolean): Rule {
     else if (typeof t === "string") targets = [t];
     else if (Array.isArray(t) && t.length && t.every((x) => typeof x === "string")) targets = t;
     else throw new RuleError("a rule in the owner's .github repo must set targets: '*', a repo name, or a list of repo names");
+    // Targets are repo names of the rule's own owner; anything with an owner part (or a pattern) is invalid.
+    if (Array.isArray(targets) && !targets.every((x) => /^[A-Za-z0-9._-]{1,100}$/.test(x))) throw new RuleError("targets must be plain repo names of this owner, not owner/repo");
   } else if (doc.targets !== undefined) throw new RuleError("targets is only allowed in the owner's .github repo");
   return { issuer, subject: doc.subject, subject_pattern: doc.subject_pattern, claim_pattern, permissions, releases: doc.releases, targets, default_branch: doc.default_branch === true };
 }

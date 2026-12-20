@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { handle, type Store } from "../src/app.ts";
+import { parseRule, RuleError } from "../src/rules.ts";
 import { encryptText } from "../src/keys.ts";
 import { AUD, NARROW_RULE, NOW, ORG_RULE, appPem, claimsFor, fakeGithub, signOidc } from "./helpers.ts";
 
@@ -9,11 +10,11 @@ const memStore = (): Store & { m: Map<string, any> } => {
   const m = new Map<string, any>();
   return { m, get: async (k) => m.get(k) ?? null, put: async (k, v) => { m.set(k, structuredClone(v)); }, take: async (k) => { const v = m.get(k) ?? null; m.delete(k); return v; } };
 };
-async function world(extra: Record<string, string> = {}, installed = ["sts-check-public", ".github", "sts-check-private"], held?: Record<string, string>) {
+async function world(extra: Record<string, string> = {}, installed = ["sts-check-public", ".github", "sts-check-private", "repo"], held?: Record<string, string>, orgs?: string[]) {
   const store = memStore();
   store.m.set("app", { id: 42, slug: "azdevex-sts", key: await encryptText(env.KEY_SECRET, appPem.privateKey) });
   const files = { "azdevex/.github:.github/sts/release-any.yaml": ORG_RULE, "azdevex/.github:.github/sts/publish-token.yaml": NARROW_RULE, ...extra };
-  const gh = fakeGithub({ files, installed, held });
+  const gh = fakeGithub({ files, installed, held, orgs });
   const d = { fetch: gh.fetch, store, now: () => NOW };
   const call = async (path: string, claims: any, body: any, token?: string) => {
     const t = token ?? (await signOidc(claims));
@@ -122,6 +123,43 @@ test("rule asks for a permission the installation lacks: refused with a reason; 
   w = await world({ "azdevex/.github:.github/sts/wf.yaml": wf.replace("actions: read", "actions: write") }, undefined, { contents: "write", metadata: "read", workflows: "write", actions: "read" });
   r = await w.call("/token", claimsFor(PRIV), { target: PUB, rule: "wf" });
   assert.equal(r.status, 403); assert.match(r.text, /actions: write \(it has actions: read\)/);
+});
+
+test("isolation: an azdevex rule never gives access to another organization's repo", async () => {
+  // the app is installed in "other" too, which has no rules at all
+  const w = await world({}, undefined, undefined, ["azdevex", "other"]);
+  for (const [path, rule, extra] of [["/token", "publish-token", {}], ["/release", "release-any", { tag: "v1", commit: SHA }]] as const) {
+    const r = await w.call(path, claimsFor(PRIV), { target: "other/repo", rule, ...extra });
+    assert.equal(r.status, 404, r.text); assert.match(r.text, /no rule named/); assert.doesNotMatch(r.text, /ghs_/);
+  }
+  // the foreign target's rules were looked up in the foreign owner only, never in azdevex's .github
+  assert.ok(!w.gh.calls.some((c) => c.url.includes("/repos/azdevex/.github/contents") && /other/.test(c.url)));
+});
+
+test("isolation: a rule cannot name a repo of another owner; unnamed foreign callers are refused", async () => {
+  assert.throws(() => parseRule("subject: a\ntargets: other/repo\n", true), RuleError);
+  assert.throws(() => parseRule("subject: a\ntargets: ['x', 'other/repo']\n", true), RuleError);
+  assert.throws(() => parseRule("subject: a\ntargets: 'sts-.*'\n", true), RuleError);
+  const w = await world();
+  // a foreign caller only gets through if the target owner's rule names it explicitly; the org rule matches the owner only
+  const r = await w.call("/release", claimsFor("other/x"), { target: PUB, rule: "release-any", tag: "v1", commit: SHA });
+  assert.equal(r.status, 403);
+  const t = await w.call("/token", claimsFor("other/x"), { target: PUB, rule: "publish-token" });
+  assert.equal(t.status, 403);
+});
+
+test("isolation: another owner's own rule cannot reach azdevex repos; a repo's own rule covers only that repo", async () => {
+  const w = await world({ "other/.github:.github/sts/grab.yaml": "targets: '*'\nsubject_pattern: '.*'\npermissions:\n  contents: write\n" }, undefined, undefined, ["azdevex", "other"]);
+  const r = await w.call("/token", claimsFor(PRIV), { target: PUB, rule: "grab" });
+  assert.equal(r.status, 404);
+  const own = "subject_pattern: '.*'\npermissions:\n  contents: read\n";
+  const w2 = await world({ "azdevex/sts-check-public:.github/sts/own.yaml": own });
+  const ok = await w2.call("/token", claimsFor(PRIV), { target: PUB, rule: "own" });
+  assert.equal(ok.status, 200);
+  const other = await w2.call("/token", claimsFor(PRIV), { target: "azdevex/repo", rule: "own" });
+  assert.equal(other.status, 404);
+  const tokenReq = w2.gh.calls.filter((c) => c.url.endsWith("/access_tokens")).map((c) => c.body.repositories.join());
+  assert.ok(tokenReq.every((x) => x === "sts-check-public" || x === ".github" || x === "repo"));
 });
 
 test("default branch cannot be verified when the app does not cover the caller", async () => {

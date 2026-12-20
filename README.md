@@ -38,10 +38,16 @@ Rule permissions and the app permission each one needs (GitHub App settings, "Re
 | `workflows: write` | Workflows: read & write | push changes to `.github/workflows/*` (needs `contents: write` too for the push) |
 | `actions: read` / `write` | Actions: read / read & write | read runs and artifacts; run, cancel, re-run workflows |
 | `packages: read` / `write` | Packages: read / read & write | container registry and other packages (ghcr.io support for installation tokens is limited by GitHub) |
+| `pages: read` / `write` | Pages: read / read & write | read or change GitHub Pages settings and builds |
+| `secrets: read` / `write` | Secrets: read / read & write | **`write` lets the workflow create, overwrite and delete the repo's Actions secrets** |
 | (Metadata: read) | Metadata: read | always granted by GitHub; the broker uses it for the default-branch check |
 | `releases: publish` | Contents: read & write | broker-side only, no token returned |
 
-A rule may only name `contents`, `workflows`, `actions` and `packages` (read or write; `metadata` is read only). The broker reads each installation's *actual* granted permissions at request time and refuses a request, naming the missing permission, when the rule asks for more than that installation has. So the owner can add permissions to the app later (and accept the change on each installation) without redeploying the broker. Unknown keys invalidate a rule (fail closed). Rules asking for a permission outside that list are invalid.
+A rule may only name `contents`, `workflows`, `actions`, `packages`, `pages` and `secrets` (read or write; `metadata` is read only). The broker reads each installation's *actual* granted permissions at request time and refuses a request, naming the missing permission, when the rule asks for more than that installation has. So the owner can add permissions to the app later (and accept the change on each installation) without redeploying the broker. Unknown keys invalidate a rule (fail closed). Rules asking for a permission outside that list are invalid.
+
+**Keep sensitive grants narrow.** `secrets: write` lets a workflow create or overwrite the target repo's secrets, and `workflows: write` lets it change workflow files (and so run arbitrary code with the repo's secrets). `contents: write` can push code. Give them only through rules with an exact `subject` and `job_workflow_ref`, and a single named target, never `targets: '*'` with a broad pattern.
+
+**Isolation (deny by default).** The target's owner decides: rules are read only from the target's own repo and from `<target owner>/.github`, so a rule in `azdevex/.github` can never give access to another organization's repo, and `targets` may only list plain repo names of that owner (`owner/repo` is an invalid rule). A rule in a repo's `.github/sts/` covers only that repo. Without a rule, with an invalid rule, or when the claims do not match, the answer is a refusal. A caller from another owner is accepted only when the target owner's rule names it (a `subject`/`subject_pattern` that matches it); `${owner}` in a pattern expands to the *target's* owner. The token is always limited to the one target repo and to the permissions the installation really holds.
 
 Other details: A rule with only `releases` refuses token requests.
 
