@@ -40,12 +40,26 @@ Rule permissions and the app permission each one needs (GitHub App settings, "Re
 | `packages: read` / `write` | Packages: read / read & write | container registry and other packages (ghcr.io support for installation tokens is limited by GitHub) |
 | `pages: read` / `write` | Pages: read / read & write | read or change GitHub Pages settings and builds |
 | `secrets: read` / `write` | Secrets: read / read & write | **`write` lets the workflow create, overwrite and delete the repo's Actions secrets** |
+| `administration: write` | Administration: read & write | **dangerous as a token: it can delete repositories and change their settings, visibility and collaborators.** Only through an explicit rule, never a broad one |
+| `repositories: create` | Administration: read & write, installed on **all** repositories | broker-side only: the broker creates the repo, no token returned |
 | (Metadata: read) | Metadata: read | always granted by GitHub; the broker uses it for the default-branch check |
 | `releases: publish` | Contents: read & write | broker-side only, no token returned |
 
-A rule may only name `contents`, `workflows`, `actions`, `packages`, `pages` and `secrets` (read or write; `metadata` is read only). The broker reads each installation's *actual* granted permissions at request time and refuses a request, naming the missing permission, when the rule asks for more than that installation has. So the owner can add permissions to the app later (and accept the change on each installation) without redeploying the broker. Unknown keys invalidate a rule (fail closed). Rules asking for a permission outside that list are invalid.
+A rule may only name `contents`, `workflows`, `actions`, `packages`, `pages`, `secrets` and `administration` (read or write; `metadata` is read only). The broker reads each installation's *actual* granted permissions at request time and refuses a request, naming the missing permission, when the rule asks for more than that installation has. So the owner can add permissions to the app later (and accept the change on each installation) without redeploying the broker. Unknown keys invalidate a rule (fail closed). Rules asking for a permission outside that list are invalid.
 
 **Keep sensitive grants narrow.** `secrets: write` lets a workflow create or overwrite the target repo's secrets, and `workflows: write` lets it change workflow files (and so run arbitrary code with the repo's secrets). `contents: write` can push code. Give them only through rules with an exact `subject` and `job_workflow_ref`, and a single named target, never `targets: '*'` with a broad pattern.
+
+**Creating repositories.** GitHub can create a repository only with a token that is not narrowed to a list of repos, and only with Administration write, which also deletes repositories and changes their settings. So the broker does not hand that out by default: a rule with `repositories: create` lets the broker create the repository itself. Such a rule is read only from the owner's `.github` repo (never from a single repo), and has no target:
+
+```yaml
+# owner/.github/.github/sts/create.yaml
+users: [{login: octocat, id: 583231}]    # or subject / subject_pattern for workflows
+repositories: create
+repo_name_pattern: 'sts-.*'               # optional, whole-name regex; ours: any name
+visibility: private                       # private (default), public or any
+```
+
+`POST /repos` `{ "owner": "org", "rule": "create", "name": "sts-new", "visibility": "private", "description": "..." }` returns `{ full_name, html_url, private }`. It works only if the app's installation on that organization has Administration write and covers **all repositories** (a selected-repositories installation is refused with a reason). The rule's visibility is the cap: a request for another visibility is refused. A plain `administration` token grant is possible but must be written out explicitly and should be as narrow as any other dangerous grant.
 
 **Isolation (deny by default).** The target's owner decides: rules are read only from the target's own repo and from `<target owner>/.github`, so a rule in `azdevex/.github` can never give access to another organization's repo, and `targets` may only list plain repo names of that owner (`owner/repo` is an invalid rule). A rule in a repo's `.github/sts/` covers only that repo. Without a rule, with an invalid rule, or when the claims do not match, the answer is a refusal. A caller from another owner is accepted only when the target owner's rule names it (a `subject`/`subject_pattern` that matches it); `${owner}` in a pattern expands to the *target's* owner. The token is always limited to the one target repo and to the permissions the installation really holds.
 
@@ -99,6 +113,7 @@ The `commit` must be a full sha that exists in the target repo. The device flow 
 The bearer token is the workflow's OIDC token with audience = the broker URL, or a GitHub user token (see above). Refusals are `403` with `{"error":"denied","reason":"..."}` and never contain a token.
 
 * `POST /token` `{ "target": "owner/repo", "rule": "name", "permissions": { "contents": "write" } }` (permissions optional, a subset of the rule's) returns `{ token, expires_at, permissions, repository }`.
+* `POST /repos` creates a repository (see above).
 * `POST /release` `{ "target", "rule", "tag", "commit": "<40-char sha>", "name", "notes", "draft", "prerelease", "assets": [{ "name", "content_base64", "content_type" }] }` returns `{ id, html_url, tag, assets }`. The release is created as a draft, assets are uploaded, then it is published, so it never appears without its assets.
 
 ## Workflow snippet

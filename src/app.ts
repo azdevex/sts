@@ -31,7 +31,7 @@ async function loadApp(d: Deps, env: Env): Promise<{ id: number; slug: string; p
   return { id: rec.id, slug: rec.slug, pem: await decryptText(env.KEY_SECRET, rec.key) };
 }
 
-async function installToken(d: Deps, env: Env, owner: string, repos: string[], perms: Record<string, string>) {
+async function installToken(d: Deps, env: Env, owner: string, repos: string[] | null, perms: Record<string, string>) {
   const app = await loadApp(d, env);
   if (!app) throw new Denied(503, "the broker's GitHub App has not been created yet");
   const jwt = await appJwt(app.pem, app.id, d.now());
@@ -44,9 +44,10 @@ async function installToken(d: Deps, env: Env, owner: string, repos: string[], p
     const h = held[k];
     if (!h || (v === "write" && h !== "write")) throw new Denied(403, "the GitHub App installation on " + owner + " does not have permission " + k + ": " + v + (h ? " (it has " + k + ": " + h + ")" : "") + "; the owner must grant it to the app and accept the change");
   }
-  const t = await gh(d, "/app/installations/" + inst.id + "/access_tokens", { method: "POST", token: jwt, body: { repositories: repos, permissions: perms } });
+  const t = await gh(d, "/app/installations/" + inst.id + "/access_tokens", { method: "POST", token: jwt, body: repos ? { repositories: repos, permissions: perms } : { permissions: perms } });
   if (!t.ok) throw new Denied(403, "the GitHub App installation does not cover " + owner + "/" + repos.join(", "));
   const j: any = await t.json();
+  if (!repos && inst.repository_selection !== "all") throw new Denied(403, "the GitHub App is installed on selected repositories of " + owner + "; creating repositories needs the installation to cover all repositories");
   return { token: j.token as string, expires_at: j.expires_at as string, permissions: j.permissions as Record<string, string> };
 }
 
@@ -57,9 +58,9 @@ async function getFile(d: Deps, token: string, owner: string, repo: string, path
   return r.text();
 }
 
-async function loadRule(d: Deps, env: Env, owner: string, repo: string, name: string): Promise<{ rule: Rule; source: string }> {
+async function loadRule(d: Deps, env: Env, owner: string, repo: string, name: string, centralOnly = false): Promise<{ rule: Rule; source: string }> {
   try {
-    if (repo !== ".github") {
+    if (repo !== ".github" && !centralOnly) {
       try {
         const t = await installToken(d, env, owner, [repo], { contents: "read" });
         const text = await getFile(d, t.token, owner, repo, ".github/sts/" + name + ".yaml");
@@ -73,7 +74,7 @@ async function loadRule(d: Deps, env: Env, owner: string, repo: string, name: st
     const text = await getFile(d, t.token, owner, ".github", ".github/sts/" + name + ".yaml");
     if (text === null) throw new Denied(404, "no rule named " + name + " for " + owner + "/" + repo);
     const rule = parseRule(text, true);
-    if (!targetAllowed(rule, repo)) throw new Denied(403, "rule " + name + " does not apply to target " + owner + "/" + repo);
+    if (!centralOnly && !targetAllowed(rule, repo)) throw new Denied(403, "rule " + name + " does not apply to target " + owner + "/" + repo);
     return { rule, source: owner + "/.github:.github/sts/" + name + ".yaml" };
   } catch (e) {
     if (e instanceof RuleError) throw new Denied(403, "rule " + name + " is invalid: " + e.message);
@@ -114,13 +115,19 @@ async function authenticate(d: Deps, env: Env, req: Request): Promise<Caller> {
 const TARGET = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/;
 const NAME = /^[A-Za-z0-9._-]{1,100}$/;
 
-async function authorize(d: Deps, env: Env, req: Request, body: any, need: "token" | "release") {
+async function authorize(d: Deps, env: Env, req: Request, body: any, need: "token" | "release" | "create") {
   const caller = await authenticate(d, env, req);
-  const tm = typeof body?.target === "string" ? TARGET.exec(body.target) : null;
-  if (!tm) throw new Denied(400, "target must be owner/repo");
+  let owner: string, repo: string;
+  if (need === "create") {
+    if (typeof body?.owner !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(body.owner)) throw new Denied(400, "owner must be an organization login");
+    owner = body.owner; repo = ".github";
+  } else {
+    const tm = typeof body?.target === "string" ? TARGET.exec(body.target) : null;
+    if (!tm) throw new Denied(400, "target must be owner/repo");
+    [, owner, repo] = tm;
+  }
   if (typeof body.rule !== "string" || !NAME.test(body.rule)) throw new Denied(400, "rule must be a rule name");
-  const [, owner, repo] = tm;
-  const { rule, source } = await loadRule(d, env, owner, repo, body.rule);
+  const { rule, source } = await loadRule(d, env, owner, repo, body.rule, need === "create");
   let why: string | undefined;
   const claims: Claims = caller.kind === "workflow" ? caller.claims : {};
   try { why = caller.kind === "user" ? checkUser(rule, caller.user) : checkClaims(rule, claims, owner); } catch (e) { if (e instanceof RuleError) throw new Denied(403, "rule " + body.rule + " is invalid: " + e.message); throw e; }
@@ -134,6 +141,7 @@ async function authorize(d: Deps, env: Env, req: Request, body: any, need: "toke
     const db = ((await r.json()) as any).default_branch;
     if (claims.ref !== "refs/heads/" + db) throw new Denied(403, "the rule requires the caller's default branch (" + db + "); this run is on " + claims.ref);
   }
+  if (need === "create" && rule.repositories !== "create") throw new Denied(403, "the rule does not grant repositories: create");
   if (need === "release" && rule.releases !== "publish") throw new Denied(403, "the rule does not grant releases: publish");
   return { caller, claims, rule, source, owner, repo };
 }
@@ -188,6 +196,28 @@ async function handleRelease(d: Deps, env: Env, req: Request) {
   }
 }
 
+async function handleCreateRepo(d: Deps, env: Env, req: Request) {
+  const body = await readBody(req);
+  const a = await authorize(d, env, req, body, "create");
+  const name = body.name;
+  if (typeof name !== "string" || !NAME.test(name) || name === "." || name === "..") throw new Denied(400, "name must be a repository name");
+  const pat = a.rule.repo_name_pattern;
+  if (pat !== undefined) {
+    let ok = false;
+    try { ok = new RegExp("^(?:" + pat + ")$").test(name); } catch { throw new Denied(403, "rule " + body.rule + " is invalid: bad repo_name_pattern"); }
+    if (!ok) throw new Denied(403, "the repository name " + name + " does not match the rule's repo_name_pattern");
+  }
+  const vis = body.visibility ?? (a.rule.visibility === "public" ? "public" : "private");
+  if (vis !== "private" && vis !== "public") throw new Denied(400, "visibility must be private or public");
+  if (a.rule.visibility !== "any" && a.rule.visibility !== vis) throw new Denied(403, "the rule only allows " + a.rule.visibility + " repositories");
+  const t = await installToken(d, env, a.owner, null, { administration: "write" });
+  const r = await gh(d, "/orgs/" + a.owner + "/repos", { method: "POST", token: t.token, body: { name, private: vis === "private", description: typeof body.description === "string" ? body.description.slice(0, 300) : undefined, auto_init: body.auto_init === true } });
+  if (r.status === 422) throw new Denied(409, "GitHub refused: the repository may already exist or the name is invalid");
+  if (!r.ok) throw new Denied(502, "GitHub refused to create the repository (" + r.status + ")");
+  const j: any = await r.json();
+  return json(200, { full_name: j.full_name, html_url: j.html_url, private: j.private, rule: a.source });
+}
+
 // ---- setup (GitHub App manifest flow) ----
 const closedPage = () => html(410, "<h1>Setup is closed</h1><p>The GitHub App has already been created.</p>");
 
@@ -233,6 +263,7 @@ export async function handle(req: Request, env: Env, d: Deps): Promise<Response>
     if (url.pathname === "/setup/callback" && req.method === "GET") return await handleCallback(d, env, req);
     if (url.pathname === "/token" && req.method === "POST") return await handleToken(d, env, req);
     if (url.pathname === "/release" && req.method === "POST") return await handleRelease(d, env, req);
+    if (url.pathname === "/repos" && req.method === "POST") return await handleCreateRepo(d, env, req);
     if (url.pathname === "/" ) { const app = await d.store.get("app"); return json(200, { service: "sts", app: app ? { id: app.id, slug: app.slug } : null, audience: env.AUDIENCE ?? url.origin }); }
     return json(404, { error: "not found" });
   } catch (e) {

@@ -32,7 +32,7 @@ permissions:
   contents: write
 `;
 
-export function fakeGithub(o: { files: Record<string, string>; installed: string[]; defaults?: Record<string, string>; held?: Record<string, string>; orgs?: string[] }) {
+export function fakeGithub(o: { files: Record<string, string>; installed: string[]; defaults?: Record<string, string>; held?: Record<string, string>; orgs?: string[]; selection?: string }) {
   const calls: { method: string; url: string; body?: any }[] = [];
   const store = new Map<string, any>();
   const f = async (input: any, init: any = {}): Promise<Response> => {
@@ -48,13 +48,14 @@ export function fakeGithub(o: { files: Record<string, string>; installed: string
       return m2 ? J(200, { login: m2[1], id: Number(m2[2]), type: "User" }) : J(401, { message: "Bad credentials" });
     }
     let m: RegExpExecArray | null;
-    if ((m = /^\/orgs\/([^/]+)\/installation$/.exec(p))) return (o.orgs ?? ["azdevex"]).includes(m[1]) ? J(200, { id: 1, permissions: o.held ?? { contents: "write", metadata: "read" } }) : J(404, {});
+    if ((m = /^\/orgs\/([^/]+)\/installation$/.exec(p))) return (o.orgs ?? ["azdevex"]).includes(m[1]) ? J(200, { id: 1, repository_selection: o.selection ?? "all", permissions: o.held ?? { contents: "write", metadata: "read" } }) : J(404, {});
     if (/^\/users\/[^/]+\/installation$/.test(p)) return J(404, {});
     if (method === "POST" && p === "/app/installations/1/access_tokens") {
       const b = JSON.parse(init.body);
-      for (const r of b.repositories) if (!o.installed.includes(r)) return J(422, { message: "not installed" });
-      return J(201, { token: "ghs_" + b.repositories.join("+") + "_" + Object.entries(b.permissions).join(","), expires_at: "2026-12-20T20:00:00Z", permissions: b.permissions });
+      for (const r of b.repositories ?? []) if (!o.installed.includes(r)) return J(422, { message: "not installed" });
+      return J(201, { token: "ghs_" + (b.repositories ?? ["ALL"]).join("+") + "_" + Object.entries(b.permissions).join(","), expires_at: "2026-12-20T20:00:00Z", permissions: b.permissions });
     }
+    if (method === "POST" && (m = /^\/orgs\/([^/]+)\/repos$/.exec(p))) { const b = JSON.parse(init.body); if (b.name === "exists") return J(422, {}); return J(201, { full_name: m[1] + "/" + b.name, html_url: "https://github.com/" + m[1] + "/" + b.name, private: b.private }); }
     if ((m = /^\/repos\/([^/]+)\/([^/]+)\/contents\/(.+)$/.exec(p))) {
       const t = o.files[m[1] + "/" + m[2] + ":" + m[3]];
       return t === undefined ? J(404, {}) : new Response(t, { status: 200 });

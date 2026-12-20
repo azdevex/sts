@@ -5,7 +5,7 @@ import { GITHUB_ISSUER, type Claims } from "./oidc.ts";
 
 // Most a rule may ask for. The broker also checks each installation's actual grant at request time,
 // so a permission the owner has not (yet) given the app is refused with a reason, not assumed.
-export const APP_PERMISSIONS: Record<string, "read" | "write"> = { contents: "write", workflows: "write", actions: "write", packages: "write", pages: "write", secrets: "write", metadata: "read" };
+export const APP_PERMISSIONS: Record<string, "read" | "write"> = { contents: "write", workflows: "write", actions: "write", packages: "write", pages: "write", secrets: "write", administration: "write", metadata: "read" };
 const RANK: Record<string, number> = { read: 1, write: 2 };
 
 export interface Rule {
@@ -15,13 +15,16 @@ export interface Rule {
   claim_pattern: Record<string, string>;
   permissions: Record<string, "read" | "write">;
   users?: { login: string; id: number }[];
+  repositories?: "create";
+  repo_name_pattern?: string;
+  visibility?: "private" | "public" | "any";
   releases?: "publish";
   targets?: "*" | string[];
   default_branch?: boolean;
 }
 export class RuleError extends Error {}
 
-const KEYS = new Set(["issuer", "subject", "subject_pattern", "claim_pattern", "permissions", "releases", "targets", "default_branch", "users"]);
+const KEYS = new Set(["issuer", "subject", "subject_pattern", "claim_pattern", "permissions", "releases", "targets", "default_branch", "users", "repositories", "repo_name_pattern", "visibility"]);
 
 export function parseRule(text: string, central: boolean): Rule {
   let doc: any;
@@ -53,18 +56,22 @@ export function parseRule(text: string, central: boolean): Rule {
     permissions[k] = v as "read" | "write";
   }
   if (doc.releases !== undefined && doc.releases !== "publish") throw new RuleError("releases must be 'publish'");
+  if (doc.repositories !== undefined && doc.repositories !== "create") throw new RuleError("repositories must be 'create'");
+  if (doc.repo_name_pattern !== undefined && (typeof doc.repo_name_pattern !== "string" || !doc.repositories)) throw new RuleError("repo_name_pattern needs repositories: create");
+  if (doc.visibility !== undefined && (!["private", "public", "any"].includes(doc.visibility) || !doc.repositories)) throw new RuleError("visibility (private, public or any) needs repositories: create");
   if (doc.default_branch !== undefined && typeof doc.default_branch !== "boolean") throw new RuleError("default_branch must be true or false");
   let targets: Rule["targets"];
   if (central) {
     const t = doc.targets;
-    if (t === "*" || t === "all") targets = "*";
+    if (t === undefined && doc.repositories === "create" && !Object.keys(permissions).length && !doc.releases) targets = undefined; // a create-only rule has no target repo
+    else if (t === "*" || t === "all") targets = "*";
     else if (typeof t === "string") targets = [t];
     else if (Array.isArray(t) && t.length && t.every((x) => typeof x === "string")) targets = t;
     else throw new RuleError("a rule in the owner's .github repo must set targets: '*', a repo name, or a list of repo names");
     // Targets are repo names of the rule's own owner; anything with an owner part (or a pattern) is invalid.
     if (Array.isArray(targets) && !targets.every((x) => /^[A-Za-z0-9._-]{1,100}$/.test(x))) throw new RuleError("targets must be plain repo names of this owner, not owner/repo");
   } else if (doc.targets !== undefined) throw new RuleError("targets is only allowed in the owner's .github repo");
-  return { issuer, subject: doc.subject, subject_pattern: doc.subject_pattern, claim_pattern, permissions, users, releases: doc.releases, targets, default_branch: doc.default_branch === true };
+  return { issuer, subject: doc.subject, subject_pattern: doc.subject_pattern, claim_pattern, permissions, users, repositories: doc.repositories, repo_name_pattern: doc.repo_name_pattern, visibility: doc.visibility ?? (doc.repositories ? "private" : undefined), releases: doc.releases, targets, default_branch: doc.default_branch === true };
 }
 
 export const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -75,7 +82,8 @@ const fullMatch = (pattern: string, owner: string, value: string) => {
 };
 
 export function targetAllowed(rule: Rule, repo: string): boolean {
-  return rule.targets === undefined || rule.targets === "*" || rule.targets.includes(repo);
+  if (rule.targets === undefined) return false;
+  return rule.targets === "*" || rule.targets.includes(repo);
 }
 
 /** A GitHub user caller: the rule must name both the login and the numeric id. */

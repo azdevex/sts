@@ -10,11 +10,11 @@ const memStore = (): Store & { m: Map<string, any> } => {
   const m = new Map<string, any>();
   return { m, get: async (k) => m.get(k) ?? null, put: async (k, v) => { m.set(k, structuredClone(v)); }, take: async (k) => { const v = m.get(k) ?? null; m.delete(k); return v; } };
 };
-async function world(extra: Record<string, string> = {}, installed = ["sts-check-public", ".github", "sts-check-private", "repo"], held?: Record<string, string>, orgs?: string[]) {
+async function world(extra: Record<string, string> = {}, installed = ["sts-check-public", ".github", "sts-check-private", "repo"], held?: Record<string, string>, orgs?: string[], selection?: string) {
   const store = memStore();
   store.m.set("app", { id: 42, slug: "azdevex-sts", key: await encryptText(env.KEY_SECRET, appPem.privateKey) });
   const files = { "azdevex/.github:.github/sts/release-any.yaml": ORG_RULE, "azdevex/.github:.github/sts/publish-token.yaml": NARROW_RULE, ...extra };
-  const gh = fakeGithub({ files, installed, held, orgs });
+  const gh = fakeGithub({ files, installed, held, orgs, selection });
   const d = { fetch: gh.fetch, store, now: () => NOW };
   const call = async (path: string, claims: any, body: any, token?: string) => {
     const t = token ?? (await signOidc(claims));
@@ -189,6 +189,56 @@ test("user caller: rules that do not name users, and workflow-only rules, refuse
   assert.equal(r.status, 403); assert.match(r.text, /does not allow workflow callers/);
   const bad = await w.call("/token", null, { target: PUB, rule: "user-rule" }, "not-a-token");
   assert.equal(bad.status, 401);
+});
+
+const CREATE_RULE = `users:\n  - login: octo-owner\n    id: 857364\nrepositories: create\nrepo_name_pattern: 'sts-.*'\n`;
+const FULL = { contents: "write", metadata: "read", administration: "write" };
+test("repositories: create makes a repo from a user caller; name outside the pattern is refused", async () => {
+  const w = await world({ "azdevex/.github:.github/sts/create.yaml": CREATE_RULE }, undefined, FULL);
+  const tok = "ghu_octo-owner_857364";
+  const ok = await w.call("/repos", null, { owner: "azdevex", rule: "create", name: "sts-create-check" }, tok);
+  assert.equal(ok.status, 200, ok.text); assert.doesNotMatch(ok.text, /ghs_/);
+  assert.equal(JSON.parse(ok.text).private, true);
+  const create = w.gh.calls.find((c) => c.method === "POST" && c.url.endsWith("/orgs/azdevex/repos"))!;
+  assert.equal(create.body.name, "sts-create-check"); assert.equal(create.body.private, true);
+  const tokReq = w.gh.calls.filter((c) => c.url.endsWith("/access_tokens")).at(-1)!;
+  assert.deepEqual(tokReq.body, { permissions: { administration: "write" } });
+  const bad = await w.call("/repos", null, { owner: "azdevex", rule: "create", name: "other-name" }, tok);
+  assert.equal(bad.status, 403); assert.match(bad.text, /does not match the rule's repo_name_pattern/);
+  const pub = await w.call("/repos", null, { owner: "azdevex", rule: "create", name: "sts-x", visibility: "public" }, tok);
+  assert.equal(pub.status, 403); assert.match(pub.text, /only allows private/);
+  const stranger = await w.call("/repos", null, { owner: "azdevex", rule: "create", name: "sts-y" }, "ghu_someone_1");
+  assert.equal(stranger.status, 403); assert.match(stranger.text, /not named by the rule/);
+  const dup = await w.call("/repos", null, { owner: "azdevex", rule: "create", name: "exists" }, tok);
+  assert.equal(dup.status, 403); // does not match sts-.*
+});
+test("repositories: create needs the installation to hold Administration write and cover all repositories", async () => {
+  const files = { "azdevex/.github:.github/sts/create.yaml": CREATE_RULE };
+  let w = await world(files);   // app only has contents/metadata
+  let r = await w.call("/repos", null, { owner: "azdevex", rule: "create", name: "sts-a" }, "ghu_octo-owner_857364");
+  assert.equal(r.status, 403); assert.match(r.text, /does not have permission administration: write/);
+  w = await world(files, undefined, FULL, undefined, "selected");
+  r = await w.call("/repos", null, { owner: "azdevex", rule: "create", name: "sts-a" }, "ghu_octo-owner_857364");
+  assert.equal(r.status, 403); assert.match(r.text, /needs the installation to cover all repositories/);
+});
+test("repositories: create is a broker-only grant: no token, no target; rules cannot be used across kinds", async () => {
+  const w = await world({ "azdevex/.github:.github/sts/create.yaml": CREATE_RULE }, undefined, FULL);
+  const tok = "ghu_octo-owner_857364";
+  const a = await w.call("/token", null, { target: PUB, rule: "create" }, tok);
+  assert.equal(a.status, 403); assert.doesNotMatch(a.text, /ghs_/);
+  const b = await w.call("/release", null, { target: PUB, rule: "create", tag: "v1", commit: SHA }, tok);
+  assert.equal(b.status, 403);
+  // a rule without repositories: create cannot create; repo-level rules are never read for creation
+  const c = await w.call("/repos", null, { owner: "azdevex", rule: "publish-token", name: "sts-z" }, tok);
+  assert.equal(c.status, 403);
+  const d = await w.call("/repos", null, { owner: "evil", rule: "create", name: "sts-z" }, tok);
+  assert.equal(d.status, 404);
+});
+test("administration as a plain token needs an explicit rule", async () => {
+  const w = await world({ "azdevex/.github:.github/sts/admin.yaml": "targets: sts-check-public\nusers: [{login: octo-owner, id: 857364}]\npermissions:\n  administration: write\n" }, undefined, FULL);
+  const r = await w.call("/token", null, { target: PUB, rule: "admin" }, "ghu_octo-owner_857364");
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(JSON.parse(r.text).permissions, { administration: "write" });
 });
 
 test("default branch cannot be verified when the app does not cover the caller", async () => {
