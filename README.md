@@ -45,11 +45,13 @@ A rule may only name `contents`, `workflows`, `actions` and `packages` (read or 
 
 Other details: A rule with only `releases` refuses token requests.
 
+Orgs with immutable subjects get `repo:owner@<id>/name@<id>:ref:...`; the optional `(@[0-9]+)?` groups accept both forms.
+
 Example, any repo of `azdevex` may publish releases to any repo of `azdevex` from its default branch:
 
 ```yaml
 targets: '*'
-subject_pattern: 'repo:${owner}/[^:]+:ref:refs/heads/.*'
+subject_pattern: 'repo:${owner}(@[0-9]+)?/[^:@]+(@[0-9]+)?:ref:refs/heads/.*'
 claim_pattern:
   repository_owner: '${owner}'
 default_branch: true

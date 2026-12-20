@@ -18,7 +18,7 @@ export const claimsFor = (repo: string, ref = "refs/heads/main", extra: any = {}
 export const appPem = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs1", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
 
 export const ORG_RULE = `targets: "*"
-subject_pattern: 'repo:\${owner}/[^:]+:ref:refs/heads/.*'
+subject_pattern: 'repo:\${owner}(@[0-9]+)?/[^:@]+(@[0-9]+)?:ref:refs/heads/.*'
 claim_pattern:
   repository_owner: '\${owner}'
 default_branch: true

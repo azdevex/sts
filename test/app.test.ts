@@ -59,6 +59,12 @@ test("workflow on another branch is refused (narrow: subject; org: default branc
   assert.equal(b.status, 403); assert.match(b.text, /default branch \(main\)/);
 });
 
+test("immutable (id-qualified) subjects are accepted by the org-wide rule", async () => {
+  const w = await world();
+  const r = await w.call("/release", claimsFor(PRIV, "refs/heads/main", { sub: "repo:azdevex@371330022/sts-check-private@1504750842:ref:refs/heads/main" }), { target: PUB, rule: "release-any", tag: "v1", commit: SHA });
+  assert.equal(r.status, 200, r.text);
+});
+
 test("caller from another owner is refused", async () => {
   const w = await world();
   const r = await w.call("/release", claimsFor("evil/sts-check-private"), { target: PUB, rule: "release-any", tag: "v1", commit: SHA });
