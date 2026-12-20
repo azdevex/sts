@@ -66,7 +66,10 @@ async function loadRule(d: Deps, env: Env, owner: string, repo: string, name: st
         if (text !== null) return { rule: parseRule(text, false), source: owner + "/" + repo + ":.github/sts/" + name + ".yaml" };
       } catch (e) { if (!(e instanceof Denied) || e.status === 502) throw e; }
     }
-    const t = await installToken(d, env, owner, [".github"], { contents: "read" }).catch(() => { throw new Denied(404, "no rule named " + name + " for " + owner + "/" + repo); });
+    const t = await installToken(d, env, owner, [".github"], { contents: "read" }).catch((e) => {
+      if (e instanceof Denied && e.status === 403) throw new Denied(404, "no rule named " + name + " in " + owner + "/" + repo + ", and the rules repo " + owner + "/.github is not readable by the app (" + e.reason + ")");
+      throw e;
+    });
     const text = await getFile(d, t.token, owner, ".github", ".github/sts/" + name + ".yaml");
     if (text === null) throw new Denied(404, "no rule named " + name + " for " + owner + "/" + repo);
     const rule = parseRule(text, true);
