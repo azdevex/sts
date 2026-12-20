@@ -1,0 +1,220 @@
+import { verifyOidc, peekKid, type Claims } from "./oidc.ts";
+import { appJwt, decryptText, encryptText, fromB64, toB64 } from "./keys.ts";
+import { checkClaims, parseRule, resolvePermissions, RuleError, targetAllowed, type Rule } from "./rules.ts";
+
+export interface Store { get(k: string): Promise<any>; put(k: string, v: any): Promise<void>; take(k: string): Promise<any> }
+export interface Env { KEY_SECRET: string; SETUP_OWNER?: string; AUDIENCE?: string }
+export interface Deps { fetch: typeof fetch; store: Store; now: () => number }
+
+class Denied extends Error {
+  status: number; reason: string;
+  constructor(status: number, reason: string) { super(reason); this.status = status; this.reason = reason; }
+}
+
+const API = "https://api.github.com";
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+const html = (status: number, body: string) => new Response("<!doctype html><meta charset=utf-8><title>azdevex-sts</title><body style='font-family:sans-serif;max-width:40em;margin:2em auto'>" + body, { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+const esc = (s: string) => s.replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
+
+async function gh(d: Deps, path: string, o: { method?: string; token?: string; body?: unknown; raw?: boolean; base?: string; rawBody?: BodyInit; contentType?: string } = {}) {
+  const headers: Record<string, string> = { accept: o.raw ? "application/vnd.github.raw+json" : "application/vnd.github+json", "user-agent": "azdevex-sts", "x-github-api-version": "2022-11-28" };
+  if (o.token) headers.authorization = "Bearer " + o.token;
+  let body: BodyInit | undefined = o.rawBody;
+  if (o.body !== undefined) { headers["content-type"] = "application/json"; body = JSON.stringify(o.body); }
+  if (o.contentType) headers["content-type"] = o.contentType;
+  return d.fetch((o.base ?? API) + path, { method: o.method ?? "GET", headers, body });
+}
+
+async function loadApp(d: Deps, env: Env): Promise<{ id: number; slug: string; pem: string } | null> {
+  const rec = await d.store.get("app");
+  if (!rec) return null;
+  return { id: rec.id, slug: rec.slug, pem: await decryptText(env.KEY_SECRET, rec.key) };
+}
+
+async function installToken(d: Deps, env: Env, owner: string, repos: string[], perms: Record<string, string>) {
+  const app = await loadApp(d, env);
+  if (!app) throw new Denied(503, "the broker's GitHub App has not been created yet");
+  const jwt = await appJwt(app.pem, app.id, d.now());
+  let r = await gh(d, "/orgs/" + owner + "/installation", { token: jwt });
+  if (r.status === 404) r = await gh(d, "/users/" + owner + "/installation", { token: jwt });
+  if (!r.ok) throw new Denied(403, "the GitHub App is not installed on " + owner);
+  const inst: any = await r.json();
+  const t = await gh(d, "/app/installations/" + inst.id + "/access_tokens", { method: "POST", token: jwt, body: { repositories: repos, permissions: perms } });
+  if (!t.ok) throw new Denied(403, "the GitHub App installation does not cover " + owner + "/" + repos.join(", "));
+  const j: any = await t.json();
+  return { token: j.token as string, expires_at: j.expires_at as string, permissions: j.permissions as Record<string, string> };
+}
+
+async function getFile(d: Deps, token: string, owner: string, repo: string, path: string): Promise<string | null> {
+  const r = await gh(d, "/repos/" + owner + "/" + repo + "/contents/" + path, { token, raw: true });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Denied(502, "could not read rule file");
+  return r.text();
+}
+
+async function loadRule(d: Deps, env: Env, owner: string, repo: string, name: string): Promise<{ rule: Rule; source: string }> {
+  try {
+    if (repo !== ".github") {
+      try {
+        const t = await installToken(d, env, owner, [repo], { contents: "read" });
+        const text = await getFile(d, t.token, owner, repo, ".github/sts/" + name + ".yaml");
+        if (text !== null) return { rule: parseRule(text, false), source: owner + "/" + repo + ":.github/sts/" + name + ".yaml" };
+      } catch (e) { if (!(e instanceof Denied) || e.status === 502) throw e; }
+    }
+    const t = await installToken(d, env, owner, [".github"], { contents: "read" }).catch(() => { throw new Denied(404, "no rule named " + name + " for " + owner + "/" + repo); });
+    const text = await getFile(d, t.token, owner, ".github", ".github/sts/" + name + ".yaml");
+    if (text === null) throw new Denied(404, "no rule named " + name + " for " + owner + "/" + repo);
+    const rule = parseRule(text, true);
+    if (!targetAllowed(rule, repo)) throw new Denied(403, "rule " + name + " does not apply to target " + owner + "/" + repo);
+    return { rule, source: owner + "/.github:.github/sts/" + name + ".yaml" };
+  } catch (e) {
+    if (e instanceof RuleError) throw new Denied(403, "rule " + name + " is invalid: " + e.message);
+    throw e;
+  }
+}
+
+let jwksCache: { keys: any[]; at: number } | undefined;
+async function authenticate(d: Deps, env: Env, req: Request): Promise<Claims> {
+  const h = req.headers.get("authorization") ?? "";
+  const m = /^Bearer (.+)$/i.exec(h);
+  if (!m) throw new Denied(401, "missing bearer OIDC token");
+  const audience = env.AUDIENCE ?? new URL(req.url).origin;
+  const kid = peekKid(m[1]);
+  if (!jwksCache || d.now() - jwksCache.at > 600 || !jwksCache.keys.some((k) => k.kid === kid)) {
+    const r = await d.fetch("https://token.actions.githubusercontent.com/.well-known/jwks", { headers: { "user-agent": "azdevex-sts" } });
+    if (!r.ok) throw new Denied(502, "could not fetch the GitHub OIDC keys");
+    jwksCache = { keys: ((await r.json()) as any).keys, at: d.now() };
+  }
+  try { return await verifyOidc(m[1], jwksCache, { now: d.now(), audience }); }
+  catch (e: any) { throw new Denied(401, "invalid OIDC token: " + e.message); }
+}
+
+const TARGET = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/;
+const NAME = /^[A-Za-z0-9._-]{1,100}$/;
+
+async function authorize(d: Deps, env: Env, req: Request, body: any, need: "token" | "release") {
+  const claims = await authenticate(d, env, req);
+  const tm = typeof body?.target === "string" ? TARGET.exec(body.target) : null;
+  if (!tm) throw new Denied(400, "target must be owner/repo");
+  if (typeof body.rule !== "string" || !NAME.test(body.rule)) throw new Denied(400, "rule must be a rule name");
+  const [, owner, repo] = tm;
+  const { rule, source } = await loadRule(d, env, owner, repo, body.rule);
+  let why: string | undefined;
+  try { why = checkClaims(rule, claims, owner); } catch (e) { if (e instanceof RuleError) throw new Denied(403, "rule " + body.rule + " is invalid: " + e.message); throw e; }
+  if (why) throw new Denied(403, why);
+  if (rule.default_branch) {
+    const cm = TARGET.exec(String(claims.repository ?? ""));
+    if (!cm) throw new Denied(403, "token has no repository claim");
+    const t = await installToken(d, env, cm[1], [cm[2]], { metadata: "read" }).catch(() => { throw new Denied(403, "cannot verify the default branch: the GitHub App has no access to caller repository " + claims.repository); });
+    const r = await gh(d, "/repos/" + claims.repository, { token: t.token });
+    if (!r.ok) throw new Denied(403, "cannot verify the default branch of " + claims.repository);
+    const db = ((await r.json()) as any).default_branch;
+    if (claims.ref !== "refs/heads/" + db) throw new Denied(403, "the rule requires the caller's default branch (" + db + "); this run is on " + claims.ref);
+  }
+  if (need === "release" && rule.releases !== "publish") throw new Denied(403, "the rule does not grant releases: publish");
+  return { claims, rule, source, owner, repo };
+}
+
+async function readBody(req: Request): Promise<any> {
+  try { return await req.json(); } catch { throw new Denied(400, "body must be JSON"); }
+}
+
+async function handleToken(d: Deps, env: Env, req: Request) {
+  const body = await readBody(req);
+  const a = await authorize(d, env, req, body, "token");
+  const r = resolvePermissions(a.rule, body.permissions);
+  if (!r.perms) throw new Denied(403, r.reason!);
+  const t = await installToken(d, env, a.owner, [a.repo], r.perms);
+  return json(200, { token: t.token, expires_at: t.expires_at, permissions: t.permissions, repository: a.owner + "/" + a.repo });
+}
+
+async function handleRelease(d: Deps, env: Env, req: Request) {
+  const body = await readBody(req);
+  const a = await authorize(d, env, req, body, "release");
+  if (typeof body.tag !== "string" || !body.tag || body.tag.length > 200) throw new Denied(400, "tag is required");
+  if (typeof body.commit !== "string" || !/^[0-9a-f]{40}$/.test(body.commit)) throw new Denied(400, "commit must be a full 40-character sha");
+  const assets: { name: string; content_base64: string; content_type?: string }[] = body.assets ?? [];
+  let total = 0;
+  for (const x of assets) {
+    if (!x || !NAME.test(String(x.name)) || typeof x.content_base64 !== "string") throw new Denied(400, "each asset needs a name and content_base64");
+    total += x.content_base64.length;
+  }
+  if (total > 60_000_000) throw new Denied(413, "assets too large");
+  const t = await installToken(d, env, a.owner, [a.repo], { contents: "write" });
+  const base = "/repos/" + a.owner + "/" + a.repo + "/releases";
+  const c = await gh(d, base, { method: "POST", token: t.token, body: { tag_name: body.tag, target_commitish: body.commit, name: body.name ?? body.tag, body: body.notes ?? "", draft: true, prerelease: body.prerelease === true } });
+  if (!c.ok) throw new Denied(502, "GitHub refused to create the release (" + c.status + ")");
+  const rel: any = await c.json();
+  try {
+    const out: { name: string; url: string }[] = [];
+    for (const x of assets) {
+      const u = await gh(d, "/repos/" + a.owner + "/" + a.repo + "/releases/" + rel.id + "/assets?name=" + encodeURIComponent(x.name), { method: "POST", token: t.token, base: "https://uploads.github.com", rawBody: fromB64(x.content_base64), contentType: x.content_type ?? "application/octet-stream" });
+      if (!u.ok) throw new Error("upload " + u.status);
+      out.push({ name: x.name, url: ((await u.json()) as any).browser_download_url });
+    }
+    let final = rel;
+    if (body.draft !== true) {
+      const p = await gh(d, base + "/" + rel.id, { method: "PATCH", token: t.token, body: { draft: false } });
+      if (!p.ok) throw new Error("publish " + p.status);
+      final = await p.json();
+    }
+    return json(200, { id: final.id, html_url: final.html_url, tag: final.tag_name, draft: final.draft === true, assets: out, rule: a.source });
+  } catch {
+    await gh(d, base + "/" + rel.id, { method: "DELETE", token: t.token });
+    throw new Denied(502, "release could not be completed and was removed");
+  }
+}
+
+// ---- setup (GitHub App manifest flow) ----
+const closedPage = () => html(410, "<h1>Setup is closed</h1><p>The GitHub App has already been created.</p>");
+
+async function handleSetup(d: Deps, env: Env, req: Request) {
+  if (await d.store.get("app")) return closedPage();
+  const url = new URL(req.url);
+  const owner = env.SETUP_OWNER ?? "azdevex";
+  const name = url.searchParams.get("name") ?? owner + "-sts";
+  if (!/^[A-Za-z0-9 _-]{3,34}$/.test(name)) return html(400, "bad name");
+  const state = toB64(crypto.getRandomValues(new Uint8Array(24))).replace(/[+/=]/g, "x");
+  await d.store.put("state:" + state, { exp: d.now() + 900, name });
+  const origin = url.origin;
+  const manifest = {
+    name, url: "https://github.com/" + owner + "/sts", redirect_url: origin + "/setup/callback", public: true,
+    hook_attributes: { url: origin + "/webhook", active: false },
+    default_permissions: { contents: "write", metadata: "read" }, default_events: [],
+  };
+  return html(200, `<h1>Create the ${esc(name)} GitHub App</h1>
+<p>Click 1 of 2. Sign in to GitHub as an owner of <b>${esc(owner)}</b>, then press the button. GitHub shows a pre-filled page for a new app named <b>${esc(name)}</b> owned by ${esc(owner)} (Contents: read/write, Metadata: read, no webhook); confirm with <i>Create GitHub App</i>. GitHub then returns here and the broker stores the app's private key encrypted; nobody sees it.</p>
+<form method="post" action="https://github.com/organizations/${esc(owner)}/settings/apps/new?state=${state}">
+<input type="hidden" name="manifest" value="${esc(JSON.stringify(manifest))}"><button style="font-size:1.2em;padding:.5em 1em">Create the GitHub App</button></form>`);
+}
+
+async function handleCallback(d: Deps, env: Env, req: Request) {
+  if (await d.store.get("app")) return closedPage();
+  const url = new URL(req.url);
+  const code = url.searchParams.get("code") ?? "", state = url.searchParams.get("state") ?? "";
+  const st = await d.store.take("state:" + state);
+  if (!st || st.exp < d.now() || !/^[A-Za-z0-9]+$/.test(code)) return html(400, "<h1>Invalid or expired setup link</h1><p>Open /setup again.</p>");
+  const r = await gh(d, "/app-manifests/" + code + "/conversions", { method: "POST" });
+  if (!r.ok) return html(502, "<h1>GitHub refused the manifest code</h1>");
+  const j: any = await r.json();
+  if (!j.id || !j.pem || !j.slug) return html(502, "<h1>Unexpected GitHub response</h1>");
+  await d.store.put("app", { id: j.id, slug: j.slug, name: j.name, key: await encryptText(env.KEY_SECRET, j.pem) });
+  return html(200, `<h1>App created: ${esc(String(j.name))} (id ${j.id})</h1>
+<p>Click 2 of 2: <a href="https://github.com/apps/${esc(String(j.slug))}/installations/new">install the app</a> on the owner account and choose <b>Only select repositories</b>. The page grants Contents (read/write) and Metadata (read) on exactly the repositories you tick.</p><p>Setup is now closed.</p>`);
+}
+
+export async function handle(req: Request, env: Env, d: Deps): Promise<Response> {
+  const url = new URL(req.url);
+  try {
+    if (url.pathname === "/setup" && req.method === "GET") return await handleSetup(d, env, req);
+    if (url.pathname === "/setup/callback" && req.method === "GET") return await handleCallback(d, env, req);
+    if (url.pathname === "/token" && req.method === "POST") return await handleToken(d, env, req);
+    if (url.pathname === "/release" && req.method === "POST") return await handleRelease(d, env, req);
+    if (url.pathname === "/" ) { const app = await d.store.get("app"); return json(200, { service: "sts", app: app ? { id: app.id, slug: app.slug } : null, audience: env.AUDIENCE ?? url.origin }); }
+    return json(404, { error: "not found" });
+  } catch (e) {
+    if (e instanceof Denied) return json(e.status, { error: e.status === 403 || e.status === 404 ? "denied" : "error", reason: e.reason });
+    return json(500, { error: "error", reason: "internal error" });
+  }
+}
+

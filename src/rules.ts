@@ -1,0 +1,96 @@
+// Rule files: octo-sts format (issuer, subject, subject_pattern, claim_pattern, permissions) plus
+// documented extensions: targets, releases, default_branch, and ${owner} in patterns.
+import { parse } from "yaml";
+import { GITHUB_ISSUER, type Claims } from "./oidc.ts";
+
+export const APP_PERMISSIONS: Record<string, "read" | "write"> = { contents: "write", metadata: "read" };
+const RANK: Record<string, number> = { read: 1, write: 2 };
+
+export interface Rule {
+  issuer: string;
+  subject?: string;
+  subject_pattern?: string;
+  claim_pattern: Record<string, string>;
+  permissions: Record<string, "read" | "write">;
+  releases?: "publish";
+  targets?: "*" | string[];
+  default_branch?: boolean;
+}
+export class RuleError extends Error {}
+
+const KEYS = new Set(["issuer", "subject", "subject_pattern", "claim_pattern", "permissions", "releases", "targets", "default_branch"]);
+
+export function parseRule(text: string, central: boolean): Rule {
+  let doc: any;
+  try { doc = parse(text); } catch { throw new RuleError("rule is not valid YAML"); }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new RuleError("rule must be a mapping");
+  for (const k of Object.keys(doc)) if (!KEYS.has(k)) throw new RuleError("unknown rule key: " + k);
+  const issuer = doc.issuer ?? GITHUB_ISSUER;
+  if (typeof issuer !== "string") throw new RuleError("issuer must be a string");
+  for (const k of ["subject", "subject_pattern"]) if (doc[k] !== undefined && typeof doc[k] !== "string") throw new RuleError(k + " must be a string");
+  if (doc.subject === undefined && doc.subject_pattern === undefined) throw new RuleError("rule needs subject or subject_pattern");
+  const claim_pattern: Record<string, string> = {};
+  for (const [k, v] of Object.entries(doc.claim_pattern ?? {})) {
+    if (typeof v !== "string") throw new RuleError("claim_pattern values must be strings");
+    claim_pattern[k] = v;
+  }
+  const permissions: Record<string, "read" | "write"> = {};
+  for (const [k, v] of Object.entries(doc.permissions ?? {})) {
+    if (!(k in APP_PERMISSIONS)) throw new RuleError("permission not available to this app: " + k);
+    if (v !== "read" && v !== "write") throw new RuleError("permission level must be read or write: " + k);
+    if (RANK[v as string] > RANK[APP_PERMISSIONS[k]]) throw new RuleError("app does not hold " + k + ": " + v);
+    permissions[k] = v as "read" | "write";
+  }
+  if (doc.releases !== undefined && doc.releases !== "publish") throw new RuleError("releases must be 'publish'");
+  if (doc.default_branch !== undefined && typeof doc.default_branch !== "boolean") throw new RuleError("default_branch must be true or false");
+  let targets: Rule["targets"];
+  if (central) {
+    const t = doc.targets;
+    if (t === "*" || t === "all") targets = "*";
+    else if (typeof t === "string") targets = [t];
+    else if (Array.isArray(t) && t.length && t.every((x) => typeof x === "string")) targets = t;
+    else throw new RuleError("a rule in the owner's .github repo must set targets: '*', a repo name, or a list of repo names");
+  } else if (doc.targets !== undefined) throw new RuleError("targets is only allowed in the owner's .github repo");
+  return { issuer, subject: doc.subject, subject_pattern: doc.subject_pattern, claim_pattern, permissions, releases: doc.releases, targets, default_branch: doc.default_branch === true };
+}
+
+export const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const fullMatch = (pattern: string, owner: string, value: string) => {
+  let re: RegExp;
+  try { re = new RegExp("^(?:" + pattern.split("${owner}").join(escapeRe(owner)) + ")$"); } catch { throw new RuleError("invalid pattern: " + pattern); }
+  return re.test(value);
+};
+
+export function targetAllowed(rule: Rule, repo: string): boolean {
+  return rule.targets === undefined || rule.targets === "*" || rule.targets.includes(repo);
+}
+
+/** Returns a denial reason, or undefined when the claims satisfy the rule. */
+export function checkClaims(rule: Rule, claims: Claims, owner: string): string | undefined {
+  if (claims.iss !== rule.issuer) return "issuer does not match the rule";
+  const sub = String(claims.sub ?? "");
+  if (rule.subject !== undefined && rule.subject !== sub) return "subject does not match the rule";
+  if (rule.subject_pattern !== undefined && !fullMatch(rule.subject_pattern, owner, sub)) return "subject does not match the rule's subject_pattern";
+  for (const [k, p] of Object.entries(rule.claim_pattern)) {
+    const v = claims[k];
+    if (v === undefined || v === null || typeof v === "object") return "claim " + k + " is missing or not a scalar";
+    if (!fullMatch(p, owner, String(v))) return "claim " + k + " does not match the rule";
+  }
+  return undefined;
+}
+
+/** Permissions a token request may get: the requested subset of the rule's (default: all of them). */
+export function resolvePermissions(rule: Rule, requested?: Record<string, string>): { perms?: Record<string, string>; reason?: string } {
+  if (!Object.keys(rule.permissions).length) return { reason: "this rule grants no token permissions" + (rule.releases ? " (it grants releases: publish only; use POST /release)" : "") };
+  if (!requested) return { perms: { ...rule.permissions } };
+  const perms: Record<string, string> = {};
+  for (const [k, v] of Object.entries(requested)) {
+    const have = rule.permissions[k];
+    if (!have) return { reason: "the rule does not grant permission " + k };
+    if (!(v in RANK) || RANK[v] > RANK[have]) return { reason: "the rule grants " + k + ": " + have + ", not " + v };
+    perms[k] = v;
+  }
+  if (!Object.keys(perms).length) return { reason: "no permissions requested" };
+  return { perms };
+}
+

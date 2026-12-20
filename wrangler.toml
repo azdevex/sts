@@ -1,0 +1,16 @@
+name = "sts"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[vars]
+SETUP_OWNER = "azdevex"
+
+[[durable_objects.bindings]]
+name = "STORE"
+class_name = "StoreDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["StoreDO"]
+
