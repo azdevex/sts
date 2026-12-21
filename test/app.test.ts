@@ -265,3 +265,64 @@ test("setup: single-use state, key stored encrypted, setup closes", async () => 
   assert.equal((await handle(new Request(AUD + "/setup/callback?code=abc123&state=" + state), env, d)).status, 410);
 });
 
+
+import { checkMintRequest, serviceInfo, serviceMint, serviceSetHook } from "../src/app.ts";
+test("service mint: org permission token for the whole installation, narrowed permissions", async () => {
+  const w = await world({}, [], { organization_self_hosted_runners: "write", metadata: "read", actions: "write" }, undefined, "selected");
+  const r = await serviceMint(w.d, env, { owner: "azdevex", permissions: { organization_self_hosted_runners: "write" } });
+  assert.deepEqual(r.permissions, { organization_self_hosted_runners: "write" });
+  const req = w.gh.calls.filter((c) => c.url.endsWith("/access_tokens")).at(-1)!;
+  assert.deepEqual(req.body, { permissions: { organization_self_hosted_runners: "write" } });
+});
+test("service mint: repo-narrowed token", async () => {
+  const w = await world({}, ["host"], { actions: "write", metadata: "read" });
+  await serviceMint(w.d, env, { owner: "azdevex", repositories: ["host"], permissions: { actions: "write" } });
+  assert.deepEqual(w.gh.calls.filter((c) => c.url.endsWith("/access_tokens")).at(-1)!.body, { repositories: ["host"], permissions: { actions: "write" } });
+});
+test("service mint: refuses permissions outside the allow list or above their cap, and bad input", async () => {
+  for (const q of [
+    { owner: "azdevex", permissions: { administration: "write" } },
+    { owner: "azdevex", permissions: { contents: "write" } },
+    { owner: "azdevex", permissions: { secrets: "read" } },
+    { owner: "azdevex", permissions: {} },
+    { owner: "a/b", permissions: { actions: "read" } },
+    { owner: "azdevex", repositories: [], permissions: { actions: "read" } },
+    { owner: "azdevex", repositories: ["../x"], permissions: { actions: "read" } },
+    { owner: "azdevex", permissions: { actions: "admin" } },
+    null,
+  ]) assert.throws(() => checkMintRequest(q), (e: any) => typeof e.reason === "string" && e.status >= 400);
+});
+test("service mint: refuses when the installation lacks the permission, naming it", async () => {
+  const w = await world({}, [], { metadata: "read" });
+  await assert.rejects(serviceMint(w.d, env, { owner: "azdevex", permissions: { organization_self_hosted_runners: "write" } }), (e: any) => /organization_self_hosted_runners/.test(e.reason) && !/ghs_/.test(e.reason));
+});
+test("service mint: unknown owner is refused", async () => {
+  const w = await world();
+  await assert.rejects(serviceMint(w.d, env, { owner: "nobody", permissions: { actions: "read" } }), (e: any) => e.status === 403);
+});
+test("service api is not an HTTP route", async () => {
+  const w = await world();
+  for (const path of ["/mint", "/info", "/hook", "/service/mint"]) {
+    const res = await handle(new Request(AUD + path, { method: "POST", body: "{}" }), env, w.d);
+    assert.equal(res.status, 404);
+  }
+});
+test("service setHook patches /app/hook/config and never returns the secret; info lists no secrets", async () => {
+  const w = await world();
+  const seen: any[] = [];
+  const base = w.d.fetch;
+  const d2 = { ...w.d, fetch: (async (u: any, i: any = {}) => {
+    const url = String(u);
+    if (url.endsWith("/app/hook/config")) { seen.push({ m: i.method, b: JSON.parse(i.body), a: i.headers.authorization }); return new Response(JSON.stringify({ url: "https://r.example/hook", content_type: "json", secret: "********" }), { status: 200 }); }
+    if (url.endsWith("/app")) return new Response(JSON.stringify({ permissions: { actions: "read" }, events: ["workflow_job"] }), { status: 200 });
+    return base(u, i);
+  }) as typeof fetch };
+  const out = await serviceSetHook(d2, env, { url: "https://r.example/hook", secret: "x".repeat(32) });
+  assert.deepEqual(out, { url: "https://r.example/hook", content_type: "json" });
+  assert.equal(seen[0].m, "PATCH"); assert.equal(seen[0].b.secret, "x".repeat(32)); assert.match(seen[0].a, /^Bearer ey/);
+  await assert.rejects(serviceSetHook(d2, env, { url: "http://r.example", secret: "x".repeat(32) }), (e: any) => e.status === 400);
+  await assert.rejects(serviceSetHook(d2, env, { url: "https://r.example/h", secret: "short" }), (e: any) => e.status === 400);
+  const info = await serviceInfo(d2, env, "azdevex");
+  assert.deepEqual(info.app.events, ["workflow_job"]);
+  assert.equal(info.installation.id, 1);
+});

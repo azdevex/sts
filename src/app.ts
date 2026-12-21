@@ -31,7 +31,7 @@ async function loadApp(d: Deps, env: Env): Promise<{ id: number; slug: string; p
   return { id: rec.id, slug: rec.slug, pem: await decryptText(env.KEY_SECRET, rec.key) };
 }
 
-async function installToken(d: Deps, env: Env, owner: string, repos: string[] | null, perms: Record<string, string>) {
+async function installToken(d: Deps, env: Env, owner: string, repos: string[] | null, perms: Record<string, string>, anyRepos = false) {
   const app = await loadApp(d, env);
   if (!app) throw new Denied(503, "the broker's GitHub App has not been created yet");
   const jwt = await appJwt(app.pem, app.id, d.now());
@@ -45,9 +45,9 @@ async function installToken(d: Deps, env: Env, owner: string, repos: string[] | 
     if (!h || (v === "write" && h !== "write")) throw new Denied(403, "the GitHub App installation on " + owner + " does not have permission " + k + ": " + v + (h ? " (it has " + k + ": " + h + ")" : "") + "; the owner must grant it to the app and accept the change");
   }
   const t = await gh(d, "/app/installations/" + inst.id + "/access_tokens", { method: "POST", token: jwt, body: repos ? { repositories: repos, permissions: perms } : { permissions: perms } });
-  if (!t.ok) throw new Denied(403, "the GitHub App installation does not cover " + owner + "/" + repos.join(", "));
+  if (!t.ok) throw new Denied(403, "the GitHub App installation does not cover " + owner + (repos ? "/" + repos.join(", ") : ""));
   const j: any = await t.json();
-  if (!repos && inst.repository_selection !== "all") throw new Denied(403, "the GitHub App is installed on selected repositories of " + owner + "; creating repositories needs the installation to cover all repositories");
+  if (!repos && !anyRepos && inst.repository_selection !== "all") throw new Denied(403, "the GitHub App is installed on selected repositories of " + owner + "; creating repositories needs the installation to cover all repositories");
   return { token: j.token as string, expires_at: j.expires_at as string, permissions: j.permissions as Record<string, string> };
 }
 
@@ -272,3 +272,66 @@ export async function handle(req: Request, env: Env, d: Deps): Promise<Response>
   }
 }
 
+
+// ---- service-binding API (no HTTP route): used by the relay Worker through a Cloudflare service binding ----
+// Only these permission names may be requested, each up to the given level. Anything else is refused.
+export const SERVICE_PERMS: Record<string, "read" | "write"> = {
+  actions: "write", contents: "read", metadata: "read", organization_self_hosted_runners: "write",
+};
+const LOGIN = /^[A-Za-z0-9-]{1,39}$/;
+const REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
+
+export function checkMintRequest(input: any): { owner: string; repositories: string[] | null; permissions: Record<string, string> } {
+  if (!input || typeof input.owner !== "string" || !LOGIN.test(input.owner)) throw new Denied(400, "owner must be a login");
+  let repositories: string[] | null = null;
+  if (input.repositories !== undefined && input.repositories !== null) {
+    if (!Array.isArray(input.repositories) || input.repositories.length < 1 || input.repositories.length > 10 || !input.repositories.every((r: any) => typeof r === "string" && REPO_NAME.test(r) && r !== "." && r !== "..")) throw new Denied(400, "repositories must be 1-10 repository names");
+    repositories = input.repositories;
+  }
+  const p = input.permissions;
+  if (!p || typeof p !== "object" || Array.isArray(p) || Object.keys(p).length === 0) throw new Denied(400, "permissions are required");
+  for (const [k, v] of Object.entries(p)) {
+    const cap = SERVICE_PERMS[k];
+    if (!cap) throw new Denied(403, "permission " + k + " cannot be requested through the service binding");
+    if (v !== "read" && v !== "write") throw new Denied(400, "permission level must be read or write");
+    if (v === "write" && cap !== "write") throw new Denied(403, "permission " + k + ": write cannot be requested through the service binding");
+  }
+  return { owner: input.owner, repositories, permissions: p as Record<string, string> };
+}
+
+/** Installation token for the owner, narrowed to the named repositories (or the whole installation) and permissions. */
+export async function serviceMint(d: Deps, env: Env, input: unknown) {
+  const q = checkMintRequest(input);
+  const t = await installToken(d, env, q.owner, q.repositories, q.permissions, true);
+  return { token: t.token, expires_at: t.expires_at, permissions: t.permissions };
+}
+
+/** What the app and one installation hold now (no secrets): to see whether the owner accepted a permission or event. */
+export async function serviceInfo(d: Deps, env: Env, owner?: string) {
+  const app = await loadApp(d, env);
+  if (!app) throw new Denied(503, "the broker's GitHub App has not been created yet");
+  const jwt = await appJwt(app.pem, app.id, d.now());
+  const a = await gh(d, "/app", { token: jwt });
+  const aj: any = a.ok ? await a.json() : {};
+  const out: any = { app: { id: app.id, slug: app.slug, permissions: aj.permissions ?? null, events: aj.events ?? null } };
+  if (owner) {
+    if (!LOGIN.test(owner)) throw new Denied(400, "owner must be a login");
+    let r = await gh(d, "/orgs/" + owner + "/installation", { token: jwt });
+    if (r.status === 404) r = await gh(d, "/users/" + owner + "/installation", { token: jwt });
+    if (r.ok) { const i: any = await r.json(); out.installation = { id: i.id, permissions: i.permissions, repository_selection: i.repository_selection, events: i.events }; }
+    else out.installation = null;
+  }
+  return out;
+}
+
+/** Set the app webhook URL and secret (PATCH /app/hook/config with the app JWT). The secret is never returned or logged. */
+export async function serviceSetHook(d: Deps, env: Env, input: any) {
+  if (!input || typeof input.url !== "string" || !/^https:\/\/[^\s]+$/.test(input.url) || typeof input.secret !== "string" || input.secret.length < 16 || input.secret.length > 200) throw new Denied(400, "url (https) and secret (16-200 chars) are required");
+  const app = await loadApp(d, env);
+  if (!app) throw new Denied(503, "the broker's GitHub App has not been created yet");
+  const jwt = await appJwt(app.pem, app.id, d.now());
+  const r = await gh(d, "/app/hook/config", { method: "PATCH", token: jwt, body: { url: input.url, secret: input.secret, content_type: "json", insecure_ssl: "0" } });
+  if (!r.ok) throw new Denied(502, "GitHub refused the webhook config (" + r.status + ")");
+  const j: any = await r.json();
+  return { url: j.url, content_type: j.content_type };
+}
