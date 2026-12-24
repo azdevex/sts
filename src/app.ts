@@ -3,7 +3,7 @@ import { appJwt, decryptText, encryptText, fromB64, toB64 } from "./keys.ts";
 import { checkClaims, checkUser, parseRule, resolvePermissions, RuleError, targetAllowed, type Rule } from "./rules.ts";
 
 export interface Store { get(k: string): Promise<any>; put(k: string, v: any): Promise<void>; take(k: string): Promise<any> }
-export interface Env { KEY_SECRET: string; SETUP_OWNER?: string; AUDIENCE?: string }
+export interface Env { KEY_SECRET: string; SETUP_OWNER?: string; AUDIENCE?: string; RELAY_WRITE_REPOS?: string }
 export interface Deps { fetch: typeof fetch; store: Store; now: () => number }
 
 class Denied extends Error {
@@ -278,10 +278,13 @@ export async function handle(req: Request, env: Env, d: Deps): Promise<Response>
 export const SERVICE_PERMS: Record<string, "read" | "write"> = {
   actions: "write", contents: "read", metadata: "read", organization_self_hosted_runners: "write",
 };
+// contents and workflows may be WRITTEN through the binding only on named relay host repos: the request must list repositories explicitly
+// (never the whole installation) and every one must be in the RELAY_WRITE_REPOS allowlist (owner/repo, comma separated, set in wrangler.toml).
+export const HOST_WRITE_PERMS = ["contents", "workflows"];
 const LOGIN = /^[A-Za-z0-9-]{1,39}$/;
 const REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
 
-export function checkMintRequest(input: any): { owner: string; repositories: string[] | null; permissions: Record<string, string> } {
+export function checkMintRequest(input: any, env?: Env): { owner: string; repositories: string[] | null; permissions: Record<string, string> } {
   if (!input || typeof input.owner !== "string" || !LOGIN.test(input.owner)) throw new Denied(400, "owner must be a login");
   let repositories: string[] | null = null;
   if (input.repositories !== undefined && input.repositories !== null) {
@@ -291,6 +294,12 @@ export function checkMintRequest(input: any): { owner: string; repositories: str
   const p = input.permissions;
   if (!p || typeof p !== "object" || Array.isArray(p) || Object.keys(p).length === 0) throw new Denied(400, "permissions are required");
   for (const [k, v] of Object.entries(p)) {
+    if (HOST_WRITE_PERMS.includes(k) && (v === "write" || k === "workflows")) {
+      const allowed = new Set(String(env?.RELAY_WRITE_REPOS ?? "").toLowerCase().split(",").map((x) => x.trim()).filter(Boolean));
+      if (v !== "read" && v !== "write") throw new Denied(400, "permission level must be read or write");
+      if (!repositories || !repositories.every((r) => allowed.has((input.owner + "/" + r).toLowerCase()))) throw new Denied(403, "permission " + k + ": " + v + " is only for relay host repos named explicitly");
+      continue;
+    }
     const cap = SERVICE_PERMS[k];
     if (!cap) throw new Denied(403, "permission " + k + " cannot be requested through the service binding");
     if (v !== "read" && v !== "write") throw new Denied(400, "permission level must be read or write");
@@ -301,7 +310,7 @@ export function checkMintRequest(input: any): { owner: string; repositories: str
 
 /** Installation token for the owner, narrowed to the named repositories (or the whole installation) and permissions. */
 export async function serviceMint(d: Deps, env: Env, input: unknown) {
-  const q = checkMintRequest(input);
+  const q = checkMintRequest(input, env);
   const t = await installToken(d, env, q.owner, q.repositories, q.permissions, true);
   return { token: t.token, expires_at: t.expires_at, permissions: t.permissions };
 }

@@ -5,6 +5,8 @@ workers_dev = true
 
 [vars]
 SETUP_OWNER = "azdevex"
+# Repos whose contents/workflows the relay may write through the service binding (its host repos). Nothing else can be written.
+RELAY_WRITE_REPOS = "azdevex/sweep-host,RefOpsTest/sweep-host,RefOpsTest/relay-host,ref12labs/hexbox,dhindex/relay-host"
 
 [[durable_objects.bindings]]
 name = "STORE"

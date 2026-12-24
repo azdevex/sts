@@ -283,6 +283,8 @@ test("service mint: refuses permissions outside the allow list or above their ca
   for (const q of [
     { owner: "azdevex", permissions: { administration: "write" } },
     { owner: "azdevex", permissions: { contents: "write" } },
+    { owner: "azdevex", repositories: ["sweep-host"], permissions: { contents: "write" } },   // no allowlist in this call: refused
+    { owner: "azdevex", permissions: { workflows: "read" } },
     { owner: "azdevex", permissions: { secrets: "read" } },
     { owner: "azdevex", permissions: {} },
     { owner: "a/b", permissions: { actions: "read" } },
@@ -325,4 +327,19 @@ test("service setHook patches /app/hook/config and never returns the secret; inf
   const info = await serviceInfo(d2, env, "azdevex");
   assert.deepEqual(info.app.events, ["workflow_job"]);
   assert.equal(info.installation.id, 1);
+});
+
+test("service mint: contents/workflows write only on explicitly named relay host repos from the allowlist", () => {
+  const env2 = { KEY_SECRET: "x", RELAY_WRITE_REPOS: "azdevex/sweep-host,RefOpsTest/relay-host" } as any;
+  const ok = checkMintRequest({ owner: "azdevex", repositories: ["sweep-host"], permissions: { contents: "write", workflows: "write", metadata: "read" } }, env2);
+  assert.deepEqual(ok.permissions, { contents: "write", workflows: "write", metadata: "read" });
+  for (const q of [
+    { owner: "azdevex", permissions: { contents: "write" } },                                              // whole installation
+    { owner: "azdevex", repositories: ["sts"], permissions: { contents: "write" } },                       // not a host repo
+    { owner: "azdevex", repositories: ["sweep-host", "sts"], permissions: { workflows: "write" } },
+    { owner: "azdevex", repositories: ["sweep-host"], permissions: { workflows: "admin" } },
+    { owner: "azdevex", repositories: ["sweep-host"], permissions: { administration: "write" } },
+    { owner: "azdevex", repositories: ["sweep-host"], permissions: { secrets: "write" } },
+  ]) assert.throws(() => checkMintRequest(q, env2), (e: any) => e.status >= 400);
+  assert.deepEqual(checkMintRequest({ owner: "azdevex", permissions: { contents: "read" } }, env2).permissions, { contents: "read" });
 });
